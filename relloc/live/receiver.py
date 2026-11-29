@@ -7,18 +7,27 @@ picks the one whose withdraw test ends the lock (the peer is searched again); th
 skipped and counted (n_shadow_withdraw), and it restarts at the next lock. With six_primary=False the lock, maintenance and pair protocol
 are node15.Node.feed itself; with True they are node15.Node.feed with M6 in place of Maintenance, and the pair protocol (the estimate
 datagrams and the confirmation) gets the 4-DoF transform that maps the peer's current position where the 6-DoF one does (six.to4)."""
+import heapq
 import numpy as np
 from . import paths, six
 import node15, rule15
 
 
 class LiveNode(node15.Node):
-    def __init__(self, *a, six_primary=False, **kw):
+    def __init__(self, *a, six_primary=False, nearest_first=False, near_min_inl=8, **kw):
         super().__init__(*a, **kw); self.six_primary = bool(six_primary)
+        # Nearest first (review24 GL "R1n", RELLOC_NEAREST_FIRST): while a peer is searched, each received keyframe is solved first against
+        # the own keyframe nearest in time only; the other own keyframes within +-win only once that solve gave a pose with
+        # >= near_min_inl inliers (they then go in as rank 1, which SolveQueue drops once the peer is locked). The nearest is decided
+        # causally: when the next own keyframe (one own period after the last) will be nearer than every own keyframe already there,
+        # the choice waits for own_ready, as node15 already does for a maintenance keyframe (Peer.pend). Locked peers: node15 unchanged.
+        self.nearest_first = bool(nearest_first); self.near_min_inl = int(near_min_inl); self.r1 = {}   # (pid, peer kf) -> state
+        self.n_r1 = {'near': 0, 'released': 0, 'held_dropped': 0, 'deferred': 0}
 
     def add_peer(self, pid, calib, maint=None, rig=None, codec=None):
         super().add_peer(pid, calib, maint=maint, rig=rig, codec=codec)
         p = self.peers[pid]; p.m6 = six.M6(rule=p.rule); p.n_shadow_withdraw = 0; p.n_lock = 0; p.n_withdraw = 0; p.p_peer = None
+        for k in [k for k in self.r1 if k[0] == pid]: del self.r1[k]
 
     def solve_pair(self, pid, dec, i):
         st, s = super().solve_pair(pid, dec, i)
@@ -27,6 +36,93 @@ class LiveNode(node15.Node):
             s['w6'] = six.w6_of_solve((h['roll'], h['pitch'], h['yaw'], h['x'], h['y'], h['z']), (s['v_yaw'], s['v_x'], s['v_y'], s['v_z']), x6)
             s['x6'] = None if x6 is None else [float(v) for v in x6]
         return st, s
+
+    def finish_solve(self, pid, dec, i, st, t_i, pose_i, own_epoch):
+        """the part of solve_pair after orin_dump.solve, for a solve run by the pipelined receiver (live/pipe.py): the same lines as
+        node15.Node.solve_pair (vote, no-pose return, VIO-world estimate) and this class's 6-DoF additions. own_epoch: the own VIO epoch
+        when the request was popped (solve_pair stamps the epoch current at its solve; a pipelined solve may finish after a reset, and
+        feed must then drop it). Returns (st, s)."""
+        h = dec['hdr']
+        if self.vote is not None and st.get('ok', 0) > 0 and st.get('ninl', 0) >= self.peers[pid].rule['min_inl'] and np.isfinite(st.get('lsr', np.nan)) and st.get('nboth', 0) >= 20:
+            self.vote.add(self.own_id, pid, t_i, st['lsr'])
+        if st.get('ok', 0) <= 0 or st.get('x6') is None and st.get('v') is None: return st, None
+        x6 = st['x6'] if st.get('x6') is not None else np.array([0.0, 0.0, np.arctan2(st['v'][1], st['v'][0]), *st['v'][2:5]])
+        v = rule15.vio_world_estimate(pose_i, (h['roll'], h['pitch'], h['yaw'], h['x'], h['y'], h['z']), x6)
+        s = {'ok': st['ok'], 'ninl': st['ninl'], 'ninl_raw': st['ninl_raw'], 'amb': st['amb'], 'sy': st['sy'], 'st': st['st'], 'i': i, 'j': h['kf'],
+             'h_x': 0.0, 'v_yaw': v[0], 'v_x': v[1], 'v_y': v[2], 'v_z': v[3], 'p_peer': (h['x'], h['y'], h['z']), 'epoch': h['epoch'], 'own_epoch': own_epoch}
+        x6s = st.get('x6')
+        s['w6'] = six.w6_of_solve((h['roll'], h['pitch'], h['yaw'], h['x'], h['y'], h['z']), (s['v_yaw'], s['v_x'], s['v_y'], s['v_z']), x6s)
+        s['x6'] = None if x6s is None else [float(v_) for v_ in x6s]
+        return st, s
+
+    # ---- nearest first (R1n)
+    def _next_nearer(self, t_last, tp, d_best):
+        """True when the next own keyframe (expected one own period after t_last) will be nearer to tp than d_best and within +-win."""
+        t_next = t_last + self._own_period()
+        return abs(t_next - tp) < d_best and t_next - tp <= self.win
+
+    def _r1_prune(self, t_ref):
+        for k in [k for k, r in self.r1.items() if t_ref - r['tp'] > 5.0]: del self.r1[k]
+
+    def requests(self, pid, kf):
+        p = self.peers.get(pid)
+        if not self.nearest_first or p is None or p.lock.locked: return super().requests(pid, kf)
+        dec, cand = super().requests(pid, kf)
+        if dec is None or 'tp' not in dec or dec.get('skipped'): return dec, cand
+        tp = dec['tp']; j = dec['hdr']['kf']; self._r1_prune(tp)
+        r = {'dec': dec, 'tp': tp, 'near': None, 'held': list(cand), 'trig': None}; self.r1[(pid, j)] = r
+        if not cand: return dec, []
+        c0 = cand[0]
+        if self._next_nearer(float(self.own_t[-1]), tp, abs(float(self.own_t[c0]) - tp)):
+            self.n_r1['deferred'] += 1; return dec, []                       # own_ready decides the nearest
+        r['near'] = c0; r['held'] = cand[1:]; self.n_r1['near'] += 1
+        return dec, [c0]
+
+    def own_ready(self, i, t_now=None):
+        if not self.nearest_first: return super().own_ready(i, t_now)
+        jobs = []; ti = float(self.own_t[i])
+        for pid, p in self.peers.items():
+            if p.lock.locked:   # node15's maintenance pairing (the deferred maintenance keyframe), as there
+                if p.pend is not None:
+                    tp = p.pend['tp']; d = np.abs(self.own_t - tp); k = int(np.argmin(d)); t_next = ti + self._own_period()
+                    if abs(t_next - tp) < d[k] and t_next - tp <= self.win: continue
+                    if d[k] <= self.win: jobs.append((pid, p.pend, k, 0))
+                    p.pend = None
+                continue
+            for kf, b in list(p.buf.items()):
+                d = abs(ti - b['tp']); r = self.r1.get((pid, b['dec']['hdr']['kf']))
+                if d <= self.win and i not in b['solved']:
+                    b['solved'].add(i); b['best'] = min(b['best'], d)
+                    if r is None: jobs.append((pid, b['dec'], i, 1))
+                    elif r['near'] is None:
+                        pool = r['held'] + [i]; k = min(pool, key=lambda k_: (abs(float(self.own_t[k_]) - b['tp']), k_))
+                        if self._next_nearer(ti, b['tp'], abs(float(self.own_t[k]) - b['tp'])): r['held'] = pool; self.n_r1['deferred'] += 1
+                        else: r['near'] = k; r['held'] = [x for x in pool if x != k]; jobs.append((pid, b['dec'], k, 0)); self.n_r1['near'] += 1
+                    elif r['trig']: jobs.append((pid, b['dec'], i, 1)); self.n_r1['released'] += 1
+                    elif r['trig'] is None: r['held'].append(i)
+                    else: self.n_r1['held_dropped'] += 1
+                if ti > b['tp'] + self.win:
+                    if r is not None and r['near'] is None and r['held']:   # no later own keyframe can come within +-win: the nearest held one
+                        k = min(r['held'], key=lambda k_: (abs(float(self.own_t[k_]) - b['tp']), k_)); r['near'] = k; r['held'] = [x for x in r['held'] if x != k]
+                        jobs.append((pid, b['dec'], k, 0)); self.n_r1['near'] += 1
+                    del p.buf[kf]
+        return jobs
+
+    def r1_done(self, pid, dec, i, st, own_epoch=None):
+        """a solve finished: when it was the nearest solve of its received keyframe, release (pose with >= near_min_inl inliers) or drop
+        the held own keyframes. own_epoch: the own VIO epoch the solve was made in (a pipelined solve can finish after an own reset:
+        nothing is released then). Returns [(pid, decoded keyframe, own index, 1)] to push (SolveQueue.push_jobs)."""
+        if not self.nearest_first or dec is None or dec.get('hdr') is None: return []
+        r = self.r1.get((pid, dec['hdr']['kf']))
+        if r is None or r['near'] != i or r['trig'] is not None: return []
+        p = self.peers.get(pid)
+        r['trig'] = bool(st is not None and st.get('v') is not None and int(st.get('ninl', 0) or 0) >= self.near_min_inl)
+        if p is None or p.lock.locked or (own_epoch is not None and own_epoch != self.own_epoch): r['trig'] = False
+        out = [(pid, r['dec'], k, 1) for k in r['held']] if r['trig'] else []
+        if r['trig']: self.n_r1['released'] += len(out)
+        else: self.n_r1['held_dropped'] += len(r['held'])
+        r['held'] = []
+        return out
 
     def set_own_epoch(self, t, epoch):
         """the own VIO epoch is the one in the own packet headers (live.vio.VioBuffer): node15's own_epoch_reset with that value instead of
@@ -99,3 +195,15 @@ class LiveNode(node15.Node):
                 'adopted': (np.asarray(o['provisional'], float) if o['source'] == 'adopted' else None), 'primary': '6dof' if self.six_primary else '4dof',
                 'primary4': prim, 'degraded': bool((p.m6 if self.six_primary else p.maint).degraded) if locked else False, 'p_peer': p.p_peer,
                 't_lock': p.t_lock, 'n_lock': p.n_lock, 'n_withdraw': p.n_withdraw, 'n_shadow_withdraw': p.n_shadow_withdraw}
+
+
+class LiveQueue(node15.SolveQueue):
+    """node15.SolveQueue with pop_r(): pop() line for line, also returning the request's rank (0 = the nearest own keyframe, 1 = another),
+    which the pipelined receiver needs at completion (COND2 there) and the nearest-first rule needs to release held requests."""
+    def pop_r(self):
+        while self.q:
+            t_av, rank, kf, i, _, pid, dec = heapq.heappop(self.q); p = self.node.peers[pid]
+            if rank > 0 and p.lock.locked: continue
+            if p.epoch is not None and dec['hdr']['epoch'] != p.epoch: continue
+            return t_av, pid, dec, i, rank
+        return None

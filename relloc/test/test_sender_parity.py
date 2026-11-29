@@ -20,7 +20,8 @@ Z = np.load(ARGS[0]); k0 = int(Z['k0']); n = int(Z['n']); dev = 'cuda'
 NC = 1 + max(int(f.split('_')[1]) for f in Z.files if f.startswith(f'{k0}_') and f.endswith('_desc'))
 W, H = tuple(int(v) for v in Z['image_size']) if 'image_size' in Z.files else (1280, 800)
 NMAX = max(Z[f'{k}_{c}_desc'].shape[0] for k in range(k0 - 10, k0 + n) for c in range(NC))
-LEAN = dict(parmin=3.0, parmin_early=3.0, mem_gate=0.0, mem_keep_fresh=False)   # sender_lean's settings
+LEAN = dict(parmin=3.0, parmin_early=3.0, mem_gate=0.0, mem_keep_fresh=False,    # sender_lean's settings
+            pad=int(os.environ.get('TRI_PAD', '0')))   # TRI_PAD: the similarity rows' padding (the node's RELLOC_TRI_PAD, default 80): 0 = sender_lean's 70
 def feats(k): return [(torch.from_numpy(np.asarray(Z[f'{k}_{c}_desc'])).to(dev), torch.from_numpy(np.asarray(Z[f'{k}_{c}_score'])).to(dev), torch.from_numpy(np.asarray(Z[f'{k}_{c}_bear'])).to(dev),
                        np.asarray(Z[f'{k}_{c}_kpts']) if f'{k}_{c}_kpts' in Z.files else np.zeros((0, 2))) for c in range(NC)]
 def pose(k): return (np.stack([Z[f'{k}_{c}_R'] for c in range(NC)]), np.stack([Z[f'{k}_{c}_p'] for c in range(NC)]), np.asarray(Z[f'{k}_pb'], float), float(Z[f'{k}_yaw']))

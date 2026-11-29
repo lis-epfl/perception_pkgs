@@ -1,9 +1,14 @@
 # relloc — relative localization between drones
 
 relloc estimates, on every drone, where each other drone's VIO world lies in its own VIO world. It is relloc2's "General Route"
-(2026-09/10), run live beside the VIO. Every 0.2 s a drone sends a packet of its image features: 500 keypoints per camera, most with depth
-from its own motion. Each receiver matches a peer's packet against its own keyframes and solves the relative pose on its GPU. It locks on
-two agreeing solves, then maintains the estimate with one solve per second.
+(2026-09/10), run live beside the VIO. Every 0.25 s (4 Hz since 2026-11-30; 0.2 s before) a drone sends a packet of its image features:
+500 keypoints per camera, most with depth from its own motion. Each receiver matches a peer's packet against its own keyframes and solves
+the relative pose on its GPU. It locks on two agreeing solves, then maintains the estimate with one solve per second.
+
+Since 2026-11-30 the node runs the setup measured on the Orin NX beside the flight VIO (relloc2 review24 round GL, relloc_explained.txt
+7.34-7.35): the GPU shared through a CUDA MPS server with relloc below the VIO, the XFeat backbone in INT8 on DLA core 0, a pipelined
+receiver (up to 3 requests in flight, the solve's CPU part in a worker process), each received keyframe solved against the nearest own
+keyframe first, keyframes at 4 Hz. Section "GPU sharing and the receiver"; every part can be switched back (table below).
 
 Off by default: nothing runs unless `RELLOC=1`.
 
@@ -16,10 +21,15 @@ source /opt/ros/humble/setup.bash; source ~/ros2_swarmnxt_ws/install/setup.bash 
 set -a; source relloc/config/relloc.env; set +a              # ROS 2 between the drones, in domain 100 (section "Between the drones")
 export RELLOC=1 RELLOC_FLIGHT_DIR=~/flight_nxt3            # the drone's deploy_vio.py folder
 export RELLOC_6DOF=1                                        # optional: the 6-DoF output drives the lock (section below)
-python3 relloc/scripts/build_xfeat_engine.py               # once per drone: the TensorRT engine that XFeat uses by default
-bash relloc/scripts/run_relloc.sh --check                   # prints the resolved settings (xfeat: TensorRT or torch) and exits
-bash relloc/scripts/run_relloc.sh
+python3 relloc/scripts/build_xfeat_engine.py --dla         # once per drone: XFeat's backbone in INT8 on DLA core 0 (~3 min)
+python3 relloc/scripts/build_xfeat_engine.py               # optional, once per drone: the GPU (fp16) engine, the fallback
+bash relloc/scripts/mps.sh start                            # BEFORE the VIO starts (section "GPU sharing and the receiver")
+bash relloc/scripts/run_relloc.sh --check                   # prints the resolved settings (xfeat engine, mps server, receiver) and exits
+bash relloc/scripts/run_relloc.sh                           # MPS client priority 1, cpus 4-7, nice 5 (RELLOC_CPUS / RELLOC_NICE)
 ```
+
+On the swarm-nxt stack the VIO runs in namespace `vio`: set `RELLOC_POSE_TOPIC=/vio/poseimu` (the default `/poseimu` receives nothing
+there), `RELLOC_FLIGHT_DIR=~/vio_calib/current` and `RELLOC_LOG_DIR=$ROS_LOG_DIR/relloc` (collected with the flight's logs).
 
 Raw UDP instead of ROS 2: `export RELLOC_TRANSPORT=udp RELLOC_DEST=192.168.1.106:47800,192.168.1.110:47800` (the other drones, or
 255.255.255.255:47800).
@@ -41,7 +51,18 @@ Raw UDP instead of ROS 2: `export RELLOC_TRANSPORT=udp RELLOC_DEST=192.168.1.106
 | `RELLOC_PARMIN_EARLY_S` | 8 | seconds after the latch at which the floor changes to `RELLOC_PARMIN_DEG` |
 | `RELLOC_PARMIN_DEG` | 6 | the floor after the change |
 | `RELLOC_MEM_GATE_DEG` | 8 | a keyframe becomes a camera's depth memory only when at least 100 of its points reach this parallax, and only those points are stored. 0 = no gate |
-| `RELLOC_XFEAT_ENGINE` | auto | `auto`: XFeat's backbone runs on the TensorRT engine at `~/relloc_engines/xfeat_b4_800x1280_fp16.engine` when it exists (build it once on each drone: `python3 relloc/scripts/build_xfeat_engine.py`), else in PyTorch with a warning; `torch`: PyTorch; a path: that engine, which must exist |
+| `RELLOC_XFEAT_ENGINE` | auto | `auto`: XFeat's backbone runs on the DLA engine at `~/relloc_engines/xfeat_b4_800x1280_dla0_int8.engine` when it exists (`build_xfeat_engine.py --dla`), else on the GPU engine at `~/relloc_engines/xfeat_b4_800x1280_fp16.engine` (`build_xfeat_engine.py`), else in PyTorch with a warning; an engine that does not load falls back to the next. `dla` / `gpu`: that engine (required); `torch`: PyTorch; a path: that engine (a file name with `_dla<k>` runs on DLA core k) |
+| `RELLOC_DLA_CORE` | from the engine name | the DLA core of a DLA engine (0 or 1) |
+| `RELLOC_KF_HZ` | 4 | keyframes per second (the image sets on a 1/RELLOC_KF_HZ grid: at 30 Hz cameras 4 Hz keeps 7 and 8 sets apart in turn). 5 = before 2026-11-30 |
+| `RELLOC_PIPELINE` | 1 | 1 = the pipelined receiver (section "GPU sharing and the receiver"); 0 = one solve at a time in the receiver thread, as before 2026-11-30 |
+| `RELLOC_NFLIGHT` | 3 | pipelined receiver: requests in flight (one per stage) |
+| `RELLOC_C_PROC` | 1 | pipelined receiver: 1 = the solve's CPU stage in a worker process (its own GIL), 0 = in a thread of the node |
+| `RELLOC_RX_STREAM_PRIO` | -1 | pipelined receiver: CUDA stream priority of its stages (0 = the lowest; the sender's stream has the highest). -1 keeps a lower-priority GPU user (depth) below relloc's solves |
+| `RELLOC_NEAREST_FIRST` | 1 | while a peer is searched, a received keyframe is solved against the own keyframe nearest in time first, and against the other own keyframes within +-0.25 s only if that solve gave a pose with at least `RELLOC_NEAREST_MIN_INL` (8) inliers. 0 = all of them at once, as before 2026-11-30 |
+| `RELLOC_TRI_PAD` | 0 | 80 = the sender's triangulation product on rows of 80 numbers (64 + 6 + zeros) instead of 70: about 12 ms less GPU per keyframe on the Orin, but not bit-exact (the product's fp16 rounding changes and a few matches tie differently: the parity hash changes on the workstation and on the Orin). 0 = the evaluated product |
+| `RELLOC_SCHED_BLOCK` | 1 | host threads that wait for the GPU sleep instead of spinning on a core (no result changes) |
+| `RELLOC_MPS_PRIORITY` | 1 | `run_relloc.sh`: relloc's CUDA MPS client priority (1 = below the VIO's 0) |
+| `RELLOC_CPUS` / `RELLOC_NICE` | 4-7 / 5 | `run_relloc.sh`: the cores relloc (and its C worker) may use, and its nice value |
 | `RELLOC_LOG_DIR` | ~/relloc_logs | one `relloc_<id>_<time>.jsonl` per run |
 | `RELLOC_POSE_TOPIC` | /poseimu | the VIO pose (`run_online_msckf`, PoseWithCovarianceStamped; `RELLOC_POSE_MSG_TYPE=nav_msgs/msg/Odometry` for an odometry topic) |
 | `RELLOC_IMU_TOPIC` | `imu_topic` of the folder's `estimator_flight.yaml`, else /fmu/out/sensor_combined | the gyro (px4_msgs SensorCombined; `RELLOC_IMU_MSG_TYPE=sensor_msgs/msg/Imu` for an Imu topic). Needed: see "What it needs" |
@@ -76,6 +97,36 @@ chain's `timeshift_cam_imu`).
   60-B estimate messages and a 749-B calibration message per second; over ROS 2 about 6-8 % more airtime (section "Between the drones").
   relloc2's radio specification: residual loss below 5 %, loss bursts shorter than 8 datagrams. With UDP: on Wi-Fi a broadcast frame goes
   at the network's basic rate, which can be too slow: prefer the unicast list.
+
+## GPU sharing and the receiver
+
+Measured on an Orin NX at the fleet's 612-MHz GPU cap beside the flight VIO (GPU KLT tracking, NVJPG decode), with relloc2's worst case
+of one drone: its own sender at 4 Hz, two peers searched (their keyframes at 4 Hz) and two maintained at 1 Hz (relloc2 review24 GL,
+relloc_explained.txt 7.34 J-L and 7.35 G; harness GL/orin/zse and GL/orin/tdm):
+
+- Without MPS the VIO and relloc are two GPU contexts that take turns on the GPU: relloc's solves took 1.3-2x longer and only 67-80 % of
+  the searches were served (0.9-s waits), with the GPU idle a quarter of the time. Pinning the VIO to other cores changed nothing.
+- **CUDA MPS server** (`scripts/mps.sh start`), the VIO at client priority 0 (the default), relloc at 1 (`run_relloc.sh` sets it): one
+  context, the VIO's kernels first. Start the server before the VIO and give every GPU process the same `CUDA_MPS_PIPE_DIRECTORY` (the
+  script's default `~/mps/pipe`); a process started before the server, or without that variable, gets its own context. Same user for all.
+  If the server dies its clients lose the GPU: start and stop it with the stack. `--check` reports whether the node found a server.
+- **Pipelined receiver** (`RELLOC_PIPELINE=1`, live/pipe.py): one solve = three stages on their own threads and CUDA streams, P (the two
+  sides' rays and descriptors), G (prefilter + LighterGlue) and C (correspondences, RANSAC, 6-DoF refinement; in a worker process,
+  live/cworker.py), up to 3 requests in flight; results reach the lock rule in the order the requests were taken. The two halves are
+  orin_dump.solve line for line (checked field by field against it: `RELLOC_PIPE_CHECK=1 RELLOC_NFLIGHT=1` runs the serial solve beside
+  every pipelined one and logs `pipe_check`). Measured: every search and maintenance request served, none stale, the sender never late;
+  relloc's response +18-28 ms over relloc alone; the VIO's image hand-off +0.3-0.45 ms (p50).
+- **XFeat's backbone on DLA core 0** (INT8, the first and last layers on the GPU; `build_xfeat_engine.py --dla`): GPU busy in the worst
+  case 0.62 instead of 0.72-0.74; locks form from the same keyframe pairs, lock time equal or better; packets leave ~50 ms later (the DLA
+  is slower than the GPU); the VIO's cost unchanged in the worst case and halved in the lock trials. The keypoints move (INT8): 86 % within
+  1 px of the fp16 GPU engine's. The host polls an event while the DLA works (a stream sync there keeps the GPU's load counter busy).
+- **Nearest first** and **4 Hz** cut the receiver's work. In relloc2's replays (GL/sched) the nearest-first rule took 31-58 % fewer
+  LighterGlue solves per searched peer; lock recall -0.0 points on the drones' recordings (one wrong lock against none), -0.7 on EuRoC,
+  ~0 on TUM-VI and UZH-FPV; lock time unchanged. 4 Hz was the user's choice for the GPU load (relloc2 KS2: about a third less load).
+- CPUs: the VIO's critical threads should not share cores with relloc. relloc2's measurement put the VIO on cores 0-3 (`OV_AFFINITY=0-3:0-3`)
+  and relloc on 4-7. On the swarm-nxt stack the PX4 agent runs on CPU 0 (FIFO 98) and the UART interrupt on CPU 1, which is why its VIO
+  runs with `OV_AFFINITY=0-7:4-7`; there relloc on 4-7 at nice 5 (the default of `run_relloc.sh`) leaves the VIO's threads first on a
+  shared core. Compare the VIO's latency files with and without relloc before relying on it in flight.
 
 ## Outputs
 
@@ -232,20 +283,22 @@ events, `own_kf.floor`).
 ```
 relloc_node.py        the node
 live/                 new code: sender.py (relloc2's sender_lean.py as a class, with the parallax rule), receiver.py (node15.Node + the 6-DoF
-                      estimate), six.py, vio.py (pose at the image instant), calib.py (flight folder, calibration datagram), lens.py,
-                      transport.py (between the drones: ROS 2 or UDP)
+                      estimate + nearest first), six.py, vio.py (pose at the image instant), calib.py (flight folder, calibration datagram), lens.py,
+                      transport.py (between the drones: ROS 2 or UDP), pipe.py + cworker.py + pipe_cuda.py (the pipelined receiver),
+                      xfeat_dla.py (XFeat's backbone on a DLA)
 core/                 relloc2 modules, byte-identical copies (md5 below): the evaluated receiver, lock rule, codec
 third_party/          XFeat + LighterGlue (verlab/accelerated_features e92685f, Apache-2.0: modules and weights unchanged)
 config/relloc.env     the flags
-scripts/              run_relloc.sh, build_xfeat_engine.py
-test/                 test_units.py, test_sender_parity.py, test_ros2_transport.py, play_pair.py (replay of recordings for the node)
+scripts/              run_relloc.sh, build_xfeat_engine.py, mps.sh (the CUDA MPS server)
+test/                 test_units.py, test_sender_parity.py, test_ros2_transport.py, test_nearest.py, play_pair.py (replay of recordings for the node)
 ```
 
 `core/` = relloc2's `orin_pkg/` (and `rule15.py`) of 2026-10-21, md5 (first 12 digits): `lg_trt.py` e28ac6ce6d5f, `lggraph.py`
 0af5173cf243, `node15.py` 7a4f9339c890, `orin_dump.py` 9099bc2efefd, `packet_codec.py` 736ce588e7ef, `rig15.py` ac8fd1064250, `rule15.py`
 75f995f0507a, `score_jit.py` 6440e24dae03, `solver.py` eca1e7c2ad9a, `xfeat_trt.py` 157675155eda, `data/desc_pca_tumvi.npz` 2e4d21ed009b,
 `data/xfeat_b4_800x1280.onnx` 3c7e56cbba02. `data/desc_pca_tumvi.npz` is the PCA basis of the descriptors, `data/xfeat_b4_800x1280.onnx`
-the XFeat backbone for TensorRT.
+the XFeat backbone for TensorRT, `data/xfeat_b4_int8.calib` (b44462c27a28, new) the INT8 scales of the DLA engine (TensorRT 10.3 entropy
+calibration on recorded drone frames, the cache of relloc2 review24 GL A2).
 
 What the live code does differently from relloc2's evaluated replay:
 
@@ -269,6 +322,39 @@ What the live code does differently from relloc2's evaluated replay:
 - Rig: drones of the fleet only (four cameras, 1280 x 800, KB4). Peers of another rig are ignored.
 
 ## Tested
+
+**2026-11-30 (this version: MPS, DLA backbone, pipelined receiver, nearest first, 4 Hz)**, on the Orin NX (JetPack 6.2.1 / L4T R36.4.4,
+TensorRT 10.3, torch 2.8.0, GPU at 612 MHz), relloc2 `review24/orinfinal` (logs raw/of1-of3):
+
+- `build_xfeat_engine.py --dla`: 191 s per engine; on four recorded images its XFeat output (keypoints, scores, descriptors) is identical
+  to that of the engine the DLA setup was measured with.
+- `test/test_units.py`, `test/test_nearest.py` (8 checks): all pass. `test_sender_parity.py`: `RELLOC_TRI_PAD=0` gives the packets of the
+  code before this version (same hash on the workstation); `TRI_PAD=80` does not (hence off by default).
+- The pipelined receiver against `orin_dump.solve` (`RELLOC_PIPE_CHECK=1 RELLOC_NFLIGHT=1`, two nodes, s3 at half speed): 199 of 199
+  solves identical in every field.
+- Two nodes on ONE Orin (both senders, both receivers; nxt3 on cpus 2-4 with DLA core 0, nxt6 on 5-7 with DLA core 1; no VIO), s3
+  simultaneous take-off in real time, inside an MPS server, graded against motion capture, against the behaviour before this version
+  (serial receiver, every candidate at once, 5 Hz, XFeat on the GPU engine) in the same setting:
+
+| | this version | before |
+|---|---|---|
+| first lock, s after the sender's lift-off (nxt3 <- nxt6, nxt6 <- nxt3) | 0.98, 0.92 | 1.03, 1.47 |
+| wrong locks / withdrawals | 0 / 0 | 0 / 0 |
+| held error 4-DoF, median / p90 | 3.9 / 7.4, 3.4 / 6.9 cm | 4.1 / 7.4, 3.8 / 6.5 cm |
+| GPU busy, mean (worst 10 s) | 0.55 (0.59) | 0.73 (0.77) |
+| keyframes skipped by a busy sender | 49 and 42 of 417 and 409 | 162 and 132 of 522 and 513 |
+| sender, ms per keyframe (p50) | 256 | 240-246 |
+| solve, ms from service start to result (p50) | 180-203 | 321-328 |
+| solves dropped as stale (> 1 s queued) | 0 | 2-4 |
+
+  Two senders and two receivers on one board are more than a drone runs; the sender's 256 ms there is above the 4-Hz period (250 ms),
+  so it skipped one keyframe in eight. The gate checks (take-off latch, first sent keyframe, receiver, floor switch) pass in every run.
+- One drone's setup: the flight VIO (r41 build, GPU tracking, swarm-nxt's `OV_AFFINITY=0-7:4-7`, MPS client priority 0) on nxt3's s3
+  recording, and one relloc node started by `run_relloc.sh` (cpus 4-7, nice 5, MPS priority 1, DLA engine; nxt3 only, so its receiver had
+  no peer), in one MPS server, against the VIO alone: the VIO's image hand-off p50 / p90 / p99 14.17 / 15.53 / 24.81 ms alone, 14.74 /
+  16.53 / 25.35 ms beside relloc (+0.6 / +1.0 / +0.5 ms; 5,529 image sets each); relloc's sender 229 / 240 ms per keyframe (p50 / p90), 7
+  of 737 keyframes skipped; GPU busy 0.43 (the VIO alone ~0.13); cpus 4-7 22-25 % busy (9 % without relloc). No PX4 agent, planner or
+  camera driver ran (they run on the drone): the drone test is the check that counts.
 
 This version (ROS 2 between the drones), 2026-10-30, on the workstation (RTX 5070, ROS 2 Humble, Fast DDS 2.6.11; relloc2
 `review24/ros2tx`). The sender and core/ are unchanged.
@@ -380,14 +466,12 @@ without a restart of relloc.
 
 ## Limits
 
-- Compute on the Orin is not measured. On the workstation (RTX 5070) the sender takes 63-71 ms per keyframe and a solve 72-74 ms
-  (medians, two nodes on one GPU). relloc2's device times were measured at 918 MHz; the fleet's GPU cap is 612 MHz. A sender slower than 0.2 s skips keyframes (census:
-  `kf_dropped_busy`); the TensorRT engine (the default once built) is the first lever. Scaled from relloc2's device times, a keyframe at 612 MHz would take
-  225-260 ms with torch XFeat and 160-190 ms with the engine (an estimate): build the engine on each drone (`--check` shows which runs).
-- relloc has not run beside the flight VIO. The VIO tracks on the GPU and pins its threads to all eight cores; relloc adds a CUDA
-  context, XFeat at 5 Hz and the solves, now from the first VIO pose on the pad. Before a flight relies on it, compare the VIO alone with
-  the VIO beside `taskset -c 4-7 nice -n 5 bash relloc/scripts/run_relloc.sh` (pose delay, incomplete image sets), with PX4 on motion
-  capture.
+- Compute on the Orin: see "Tested" (2026-11-30). A sender slower than the keyframe period skips keyframes (census: `kf_dropped_busy`,
+  `sender_ms_med`); check both on the drone. Not in this version (measured in relloc2's harness, not ported): CUDA graphs for the
+  receiver's peer side and matcher host work and for the sender's remaining eager steps, and the sender in a process of its own; they cut
+  GPU busy and the sender's time further.
+- The node has run beside the flight VIO on the Orin only as described in "Tested", not on a drone with PX4 and the rest of the flight
+  stack (see "GPU sharing and the receiver", CPUs). Compare the VIO alone with the VIO beside relloc before a flight relies on it.
 - The packet header carries the peer's pose at its keyframe; `position` is therefore 0.1-0.3 s old.
 - ROS 2 between the drones has run on one workstation only: not over the drones' Wi-Fi, not on the Orin (its receive CPU above is an
   estimate), not through domain_bridge, not with three or more drones. Measure it on the drones' Wi-Fi before a flight relies on it.

@@ -47,7 +47,10 @@ def config():
          'sim_time': E('RELLOC_SIM_TIME', '0') == '1', 'prio': E('RELLOC_SENDER_PRIO', '1') == '1', 'name': E('RELLOC_NODE_NAME', ''),
          'engine': E('RELLOC_XFEAT_ENGINE', 'auto'), 'parmin': float(E('RELLOC_PARMIN_DEG', '6')), 'parmin_early': float(E('RELLOC_PARMIN_EARLY_DEG', '8')),
          'early_s': float(E('RELLOC_PARMIN_EARLY_S', '8')), 'mem_gate': float(E('RELLOC_MEM_GATE_DEG', '8')),
-         'transport': E('RELLOC_TRANSPORT', 'ros2').strip().lower(), 'ros_domain': E('RELLOC_ROS_DOMAIN', '100').strip(), 'ros_depth': E('RELLOC_ROS_DEPTH', '128').strip()}
+         'transport': E('RELLOC_TRANSPORT', 'ros2').strip().lower(), 'ros_domain': E('RELLOC_ROS_DOMAIN', '100').strip(), 'ros_depth': E('RELLOC_ROS_DEPTH', '128').strip(),
+         'kf_hz': float(E('RELLOC_KF_HZ', '4')), 'pipe': E('RELLOC_PIPELINE', '1') == '1', 'nflight': int(E('RELLOC_NFLIGHT', '3')), 'cproc': E('RELLOC_C_PROC', '1') == '1',
+         'rx_sprio': int(E('RELLOC_RX_STREAM_PRIO', '-1')), 'nearest': E('RELLOC_NEAREST_FIRST', '1') == '1', 'near_inl': int(E('RELLOC_NEAREST_MIN_INL', '8')),
+         'sched_block': E('RELLOC_SCHED_BLOCK', '1') == '1', 'tri_pad': int(E('RELLOC_TRI_PAD', '0'))}
     if not c['id'] or not c['id'].isdigit() or not 0 <= int(c['id']) <= 255: raise SystemExit(f'RELLOC_ID must be a drone number 0-255 (hostname gives {_id_default()!r})')
     c['id'] = int(c['id'])
     if c['transport'] not in ('ros2', 'udp'): raise SystemExit(f"RELLOC_TRANSPORT {c['transport']!r}: ros2 or udp")
@@ -60,7 +63,22 @@ def config():
         if not 0 <= c[k] < 90: raise SystemExit(f'{v} {c[k]}: a parallax angle in deg, 0-90')
     if c['early_s'] < 0 or c['hold'] < 0: raise SystemExit('RELLOC_PARMIN_EARLY_S and RELLOC_TAKEOFF_HOLD_S: seconds, >= 0')
     if not c['flight_dir']: raise SystemExit('RELLOC_FLIGHT_DIR: the flight folder of this drone (deploy_vio.py output) is required')
+    if not 0.5 <= c['kf_hz'] <= 10: raise SystemExit(f"RELLOC_KF_HZ {c['kf_hz']}: keyframes per second, 0.5-10")
+    if not 1 <= c['nflight'] <= 8: raise SystemExit(f"RELLOC_NFLIGHT {c['nflight']}: requests in flight in the pipelined receiver, 1-8")
+    if c['rx_sprio'] > 0: raise SystemExit(f"RELLOC_RX_STREAM_PRIO {c['rx_sprio']}: a CUDA stream priority, 0 (lowest) or negative (higher)")
     return c
+
+
+def mps_state():
+    """how this process will meet the GPU's other users: the CUDA MPS server it joins (control pipe in CUDA_MPS_PIPE_DIRECTORY, default
+    /tmp/nvidia-mps) and its client priority. Without a server every GPU process has its own context and they take turns on the GPU
+    (time slicing): beside the GPU-tracking flight VIO that doubled relloc's solve time and overflowed its queue (explain 7.34 J)."""
+    import socket
+    pd = E('CUDA_MPS_PIPE_DIRECTORY', '') or '/tmp/nvidia-mps'; up = False
+    try:
+        sk = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET); sk.settimeout(0.5); sk.connect(os.path.join(pd, 'control')); sk.close(); up = True   # a stale socket file refuses
+    except OSError: pass
+    return {'pipe_dir': pd, 'server': up, 'client_priority': E('CUDA_MPS_CLIENT_PRIORITY', '0') or '0'}
 
 
 def main():
@@ -85,7 +103,11 @@ def main():
                'peers': sorted(peers_ok) if peers_ok else 'any', 'primary_output': '6dof' if C['six'] else '4dof', 'takeoff_hold_s': C['hold'],
                'takeoff_dz_m': C['dz'], 'parallax_floor_deg': {'until_takeoff_plus_s': C['early_s'], 'early': C['parmin_early'], 'after': C['parmin']},
                'memory': {'store_gate_deg': C['mem_gate'], 'keeps_fresh_depths': True}, 'log_dir': C['log_dir'], 'max_queue_s': C['max_queue_s'],
-               'topic_prefix': C['topic'], 'sim_time': C['sim_time'], 'xfeat': f'TensorRT {engine} ({how})' if engine else f'torch (batched): {how}'}
+               'topic_prefix': C['topic'], 'sim_time': C['sim_time'],
+               'xfeat': (f'TensorRT {engine} ({how}' + (f', DLA core {paths.dla_core(engine)})' if paths.dla_core(engine) is not None else ', GPU)')) if engine else f'torch (batched): {how}',
+               'keyframes_hz': C['kf_hz'], 'nearest_first': {'on': C['nearest'], 'min_inliers': C['near_inl']},
+               'receiver': ({'pipelined': True, 'in_flight': C['nflight'], 'c_stage': 'worker process' if C['cproc'] else 'thread', 'stream_priority': C['rx_sprio']}
+                            if C['pipe'] else {'pipelined': False}), 'sched_block': C['sched_block'], 'mps': mps_state(), 'cpus': sorted(os.sched_getaffinity(0))}
     print('[relloc] ' + json.dumps(summary), flush=True)
     if C['transport'] == 'udp' and any(h == '255.255.255.255' or h.endswith('.255') for h, _ in dest):
         print('[relloc] WARNING: broadcast destination: on Wi-Fi broadcast frames go at the basic rate without retries; ~1.7 Mbit/s per drone may not fit. Prefer RELLOC_DEST=<peer>:<port>,...', flush=True)
@@ -98,8 +120,18 @@ def main():
         print(f'[relloc] WARNING: XFeat runs in PyTorch ({how}); at the fleet\'s 612-MHz GPU cap the sender is estimated to exceed the '
               '0.2-s keyframe interval (README, Limits)', flush=True)
     if not C['imu']: print('[relloc] WARNING: no IMU topic: the attitude between VIO poses is interpolated (tilt error ~3x in the replay test)', flush=True)
+    if not summary['mps']['server']:
+        print(f"[relloc] WARNING: no CUDA MPS server at {summary['mps']['pipe_dir']}: relloc and the VIO get separate GPU contexts and take turns "
+              'on the GPU (relloc solves ~2x slower, its queue overflows beside the flight VIO). Start the server before the VIO and relloc '
+              '(scripts/mps.sh start) and give both the same CUDA_MPS_PIPE_DIRECTORY (README, GPU sharing)', flush=True)
+    elif summary['mps']['client_priority'] != '1':
+        print('[relloc] WARNING: CUDA_MPS_CLIENT_PRIORITY is not 1: relloc\'s kernels do not yield to the VIO\'s (scripts/run_relloc.sh sets it)', flush=True)
     if '--check' in sys.argv: return
     os.environ.setdefault('CAPTURE_MODE', 'thread_local')
+    os.environ['RELLOC_SCHED_BLOCK'] = '1' if C['sched_block'] else '0'   # the C worker process reads it
+    if C['sched_block']:   # blocking host waits for the GPU (no core spins in a sync), set before this process creates its CUDA context
+        from live import pipe_cuda; SB = pipe_cuda.sched_block()
+    else: SB = None
 
     import rclpy
     from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy
@@ -139,16 +171,26 @@ def main():
     for Bn in range(1, RX.CAMPAIRS + 1): RX.G._get(Bn, K_, K_, False); RX.G._get(Bn, L_, L_, True)
     torch.cuda.synchronize()
     xf = XFeat(top_k=3000); xf.dev = dev; XT = None
-    if engine:
+    def load_engine(path):
+        core = paths.dla_core(path)
+        if core is not None:   # the backbone on a DLA (live/xfeat_dla.py: the host polls an event instead of a GPU-side wait)
+            from live import xfeat_dla
+            return xfeat_dla.XFeatDLA(xf, path, core)
+        cwd = os.getcwd()
+        try: import xfeat_trt                                                                  # xfeat_trt changes to its own directory
+        finally: os.chdir(cwd)
+        return xfeat_trt.XFeatTRT(xf, path)
+    tried = [engine] if engine else []
+    if engine and how == 'auto' and paths.dla_core(engine) is not None and os.path.exists(os.path.expanduser(paths.ENGINE)): tried.append(os.path.expanduser(paths.ENGINE))
+    for k_, eng_ in enumerate(tried):
         try:
-            cwd = os.getcwd()
-            try: import xfeat_trt                                                              # xfeat_trt changes to its own directory
-            finally: os.chdir(cwd)
-            XT = xfeat_trt.XFeatTRT(xf, engine)
-        except Exception as e:                                       # no TensorRT, or an engine built for another GPU or TensorRT version
+            XT = load_engine(eng_); engine = eng_; break
+        except Exception as e:                                       # no TensorRT, or an engine built for another GPU / DLA or TensorRT version
             if how != 'auto': raise
-            print(f'[relloc] WARNING: TensorRT engine {engine} not usable ({type(e).__name__}: {e}): XFeat runs in PyTorch', flush=True)
-            log('xfeat_fallback', engine=engine, error=f'{type(e).__name__}: {e}')
+            nxt = tried[k_ + 1] if k_ + 1 < len(tried) else None
+            print(f"[relloc] WARNING: TensorRT engine {eng_} not usable ({type(e).__name__}: {e}): XFeat runs {'with ' + nxt if nxt else 'in PyTorch'}", flush=True)
+            log('xfeat_fallback', engine=eng_, error=f'{type(e).__name__}: {e}', next=nxt or 'torch')
+    log('xfeat', engine=engine if XT is not None else None, dla_core=paths.dla_core(engine) if XT is not None else None)
     from concurrent.futures import ThreadPoolExecutor
     POOL = ThreadPoolExecutor(cal.ncam, thread_name_prefix='relloc-jpeg')
     def decode(raw):   # one serialized image message -> 8-bit grey image (H, W)
@@ -159,7 +201,7 @@ def main():
         m = deserialize_message(raw, Image)
         if m.encoding not in ('mono8', '8UC1'): raise ValueError(f'image encoding {m.encoding}: mono8 expected')
         return np.frombuffer(m.data, np.uint8).reshape(m.height, m.step)[:, :m.width].copy()
-    S = SND.LiveSender(cal.ncam, cal.W, cal.H, C['id'], parmin=C['parmin'], parmin_early=C['parmin_early'], mem_gate=C['mem_gate']); S.CAPTURE_MODE = os.environ['CAPTURE_MODE']
+    S = SND.LiveSender(cal.ncam, cal.W, cal.H, C['id'], parmin=C['parmin'], parmin_early=C['parmin_early'], mem_gate=C['mem_gate'], pad=C['tri_pad']); S.CAPTURE_MODE = os.environ['CAPTURE_MODE']
     P_ = np.load(paths.PCA); codec = PC.Codec(P_['mu'], P_['basis'], cal.W, cal.H)
     own_pc = cal.peer_calib(node15)
     OWN = {}; OL = threading.Lock()
@@ -169,8 +211,17 @@ def main():
         if e['A'] is None:
             e['A'] = node15.peer_side(codec.decode_v3(e['dg'], reconstruct=False), own_pc, codec)
         return (e['t'], e['pose'], e['A'], e['health'])
-    nd = RCV.LiveNode(codec, RX.solve, own, [], win=0.25, rule=None, clock_free=True, own_id=C['id'], rig=CAL.RIG, own_fx=cal.fx, pair_protocol=True, six_primary=C['six'])
-    SQ = node15.SolveQueue(nd)
+    nd = RCV.LiveNode(codec, RX.solve, own, [], win=0.25, rule=None, clock_free=True, own_id=C['id'], rig=CAL.RIG, own_fx=cal.fx, pair_protocol=True, six_primary=C['six'],
+                      nearest_first=C['nearest'], near_min_inl=C['near_inl'])
+    SQ = RCV.LiveQueue(nd)
+    PIPE = None
+    if C['pipe']:   # the pipelined receiver (live/pipe.py): P -> G -> C stages, up to RELLOC_NFLIGHT requests in flight, C in a worker process
+        from live import pipe as LP
+        assert nd.pf_gate == 0, 'pipelined receiver: the prefilter gate (pf_gate) is not wired'
+        chk = E('RELLOC_PIPE_CHECK', '0') == '1'
+        if chk and C['nflight'] != 1: raise SystemExit('RELLOC_PIPE_CHECK=1 needs RELLOC_NFLIGHT=1 (the check runs the serial solve while the G stage is idle)')
+        PIPE = LP.LivePipe(prio=C['rx_sprio'], cproc=C['cproc'], check=chk)
+        log('pipeline', in_flight=C['nflight'], stream_priority=PIPE.prio, c_worker=None if PIPE.cw is None else PIPE.cw.hello, sched_block=SB)
     if C['transport'] == 'udp': tx = TR.Udp(C['port'], dest, now)
     else: tx = TR.Ros2(C['id'], now, domain=C['ros_domain'], peers=peers_ok, depth=C['ros_depth'])
     log('transport', transport=C['transport'], rx_thread=tx.th.native_id, **(link if C['transport'] == 'udp' else {'ros2': tx.describe()}))   # rx_thread: Linux thread id (top -H)
@@ -194,6 +245,10 @@ def main():
             ros.create_subscription(Imu, C['imu'], on_imu, QoSProfile(reliability=ReliabilityPolicy.BEST_EFFORT, history=HistoryPolicy.KEEP_LAST, depth=200))
         else: raise SystemExit(f"RELLOC_IMU_MSG_TYPE {C['imu_type']}: px4_msgs/msg/SensorCombined or sensor_msgs/msg/Imu")
     FS = {}; FL = threading.Lock(); FQ = collections.deque(maxlen=1); FC = threading.Condition(FL); last_kf = [-1e18]
+    # keyframes on a 1/RELLOC_KF_HZ grid of image times: an image set is kept when its stamp reaches the next grid time (minus 13 ms, 0.4 of a
+    # 30-Hz frame); the grid restarts at the kept stamp after a gap. 5 Hz keeps every 6th set of a 30-Hz camera, as the rule before (>= 0.199
+    # s after the last kept one); 4 Hz keeps 7 and 8 sets apart in turn (0.233 / 0.267 s, 4.0 per second on average).
+    KF_P = 1.0 / C['kf_hz']; KF_TOL = 0.013; next_kf = [-1e18]
     # images arrive serialized (raw=True): the executor thread only reads the stamp from the CDR header (Header.stamp leads both message
     # types); the four images of a kept set are deserialized and decoded on the sender's pool. At 30 Hz x 4 cameras this keeps the
     # executor thread from losing images while the sender and receiver threads hold the interpreter.
@@ -210,7 +265,9 @@ def main():
             e = FS.setdefault(ts, [None] * cal.ncam); e[c] = raw
             if all(x is not None for x in e):
                 del FS[ts]
-                if (ts - last_kf[0]) * 1e-9 >= 0.2 - 1e-3:
+                tsec = ts * 1e-9
+                if tsec >= next_kf[0] - KF_TOL:
+                    next_kf[0] = next_kf[0] + KF_P if tsec < next_kf[0] + KF_P - KF_TOL else tsec + KF_P
                     last_kf[0] = ts
                     if FQ: st['kf_dropped_busy'] += 1
                     FQ.append((ts, e)); FC.notify()
@@ -256,7 +313,7 @@ def main():
         m.point.x, m.point.y, m.point.z = (float(v) for v in x); pub_for(pid)['position'].publish(m)
 
     # ---- sender thread
-    hs = torch.cuda.Stream(priority=-1) if C['prio'] else torch.cuda.current_stream()
+    hs = torch.cuda.Stream(priority=torch.cuda.Stream.priority_range()[1]) if C['prio'] else torch.cuda.current_stream()   # the highest stream priority
     OQ = collections.deque(); air = {'epoch': None, 't_off': None, 'floor': None}; kidx = [0]; tim = collections.deque(maxlen=200); LAT = collections.deque(maxlen=50)
     def sender_loop():
         while not stop.is_set():
@@ -338,6 +395,44 @@ def main():
                 HDR[(drone, kf)] = True; log('peer_kf', peer=drone, kf=kf, t_hdr=h['t'], t_arr=t, epoch=h['epoch'], pose=[h['roll'], h['pitch'], h['yaw'], h['x'], h['y'], h['z']], health=h['health'])
                 publish_position(drone, h)
                 for kk in [kk for kk in HDR if kk[0] == drone and kk[1] < kf - 50]: del HDR[kk]
+    NS = collections.Counter()   # pipelined receiver: requests dropped at completion (cond2, peer_changed), solve errors
+    def complete(pid, dec, i, rank, t_av, stt, s, ms, extra, own_epoch=None):
+        """a finished solve (serial or pipelined): feed the lock rule / maintenance, log, publish, and release the requests the
+        nearest-first rule held for this received keyframe."""
+        solve_ms.append(ms); st['solves'] += 1
+        t2 = now(); p = nd.peers.get(pid)
+        if p is None: return
+        was = p.lock.locked; nd.feed(pid, s, t2)
+        h = dec['hdr']; z = float(nd_z(s)) if s is not None else None
+        log('solve', peer=pid, i=int(i), j=int(h['kf']), rank=int(rank), t_own=float(nd.own_t[i]), t_peer=float(h['t']), t_av=t_av, ms=ms, ok=int(stt.get('ok', 0)),
+            ninl=stt.get('ninl'), ninl_raw=stt.get('ninl_raw'), amb=stt.get('amb'), sy=stt.get('sy'), st=stt.get('st'), z=z, npairs=stt.get('npairs'),
+            v4=None if s is None else [s['v_yaw'], s['v_x'], s['v_y'], s['v_z']], w6=None if s is None else s['w6'], x6=None if s is None else s['x6'],
+            p_peer=None if s is None else s['p_peer'], err=stt.get('error'), **extra)
+        if not was and p.lock.locked: log('lock', peer=pid, members=[[int(m['i']), int(m['j'])] for m in p.lock.members], e4=p.maint.est, e6=p.m6.est)
+        if was and not p.lock.locked: log('withdraw', peer=pid)
+        publish(pid, t2)
+        rel = nd.r1_done(pid, dec, i, stt, own_epoch)
+        if rel: SQ.push_jobs(t2, rel); log('nearest_release', peer=pid, j=int(h['kf']), own=[int(x[2]) for x in rel])
+    def submit(it, t):
+        t_av, pid, dec, i, rank = it; p = nd.peers[pid]
+        def mk(dec=dec, i=i, p=p):   # P stage (its own thread and stream): side A of own keyframe i (cached) and side B of the received one
+            o = own(i); return o[0], o[1], o[2], node15.peer_side(dec, p.calib, p.codec)
+        PIPE.submit({'mk': mk, 'rig': p.rig, 'fx': nd._fx(p), 'pid': pid, 'dec': dec, 'i': i, 'rank': rank, 't_av': t_av, 'peer': p, 'own_epoch': nd.own_epoch, 't_pop': t,
+                     'inflight': PIPE.in_flight() + 1, 't_sub': time.perf_counter()})
+    def complete_job(job):
+        pid, dec, i, rank = job['pid'], job['dec'], job['i'], job['rank']; p = nd.peers.get(pid); j = int(dec['hdr']['kf'])
+        ms = 1e3 * (job['c1'] - job['s0']) if 's0' in job else 0.0
+        extra = {'pipe': {'p_ms': round(1e3 * (job['p1'] - job['s0']), 2), 'g_ms': round(1e3 * (job['g1'] - job['p1']), 2), 'c_wait_ms': round(1e3 * (job['c0'] - job['g1']), 2),
+                          'c_ms': round(1e3 * (job['c1'] - job['c0']), 2), 'cw_ms': round(1e3 * job['cw'], 2) if 'cw' in job else None, 'inflight': job.get('inflight'),
+                          'wait_ms': round(1e3 * (job['s0'] - job['t_sub']), 2) if 't_sub' in job else None}} if 's0' in job else {}
+        if 'check' in job: log('pipe_check', peer=pid, i=int(i), j=j, **job['check'])
+        if p is None or p is not job['peer']: NS['peer_changed'] += 1; log('solve_drop', peer=pid, i=int(i), j=j, reason='peer_changed'); return
+        if rank > 0 and p.lock.locked: NS['cond2'] += 1; log('solve_drop', peer=pid, i=int(i), j=j, reason='cond2'); return   # as the serial pop would have skipped it
+        if 'err' in job:
+            err = job['err'].strip().splitlines()[-1][:300] if job['err'].strip() else 'error'; NS['solve_error'] += 1
+            p.events.append((None, 'solve_error', err)); stt, s = {'ok': 0, 'error': err}, None; log('error', where='solve', err=job['err'][-1500:])
+        else: stt, s = nd.finish_solve(pid, dec, i, job['st'], job['t_i'], job['pose_i'], job['own_epoch'])
+        complete(pid, dec, i, rank, job['t_av'], stt, s, ms, extra, job['own_epoch'])
     def receiver_loop():
         T = {'est': 0.0, 'cal': -1e9, 'stat': 0.0}; nerr = 0
         while not stop.is_set():
@@ -346,7 +441,9 @@ def main():
                 nerr += 1; st['rx_error'] += 1; busy = False
                 if nerr <= 20 or nerr % 100 == 0:
                     import traceback; log('error', where='receiver', err=repr(ex), tb=traceback.format_exc()[-1500:], n=nerr)
-            if not busy: time.sleep(0.003)
+            if not busy:
+                if PIPE is None: time.sleep(0.003)
+                else: PIPE.ev.wait(0.003); PIPE.ev.clear()   # wakes at once when a stage hands a job on
     def receiver_step(T):
         if True:
             t = now(); busy = False
@@ -372,19 +469,19 @@ def main():
                         if dec is not None and cand: SQ.push(t, pid, dec, cand)
                         busy = True
             if ready_rx.is_set():
-                it = SQ.pop()
-                while it is not None and t - it[0] > C['max_queue_s']: st['solve_stale'] += 1; it = SQ.pop()
-                if it is not None:
-                    t_av, pid, dec, i = it; t0 = time.perf_counter(); stt, s = nd.solve_pair(pid, dec, i); dt = time.perf_counter() - t0; solve_ms.append(dt * 1e3); st['solves'] += 1
-                    t2 = now(); was = nd.peers[pid].lock.locked; nd.feed(pid, s, t2); p = nd.peers[pid]
-                    h = dec['hdr']; z = float(nd_z(s)) if s is not None else None
-                    log('solve', peer=pid, i=int(i), j=int(h['kf']), t_own=float(nd.own_t[i]), t_peer=float(h['t']), t_av=t_av, ms=dt * 1e3, ok=int(stt.get('ok', 0)),
-                        ninl=stt.get('ninl'), ninl_raw=stt.get('ninl_raw'), amb=stt.get('amb'), sy=stt.get('sy'), st=stt.get('st'), z=z, npairs=stt.get('npairs'),
-                        v4=None if s is None else [s['v_yaw'], s['v_x'], s['v_y'], s['v_z']], w6=None if s is None else s['w6'], x6=None if s is None else s['x6'],
-                        p_peer=None if s is None else s['p_peer'], err=stt.get('error'))
-                    if not was and p.lock.locked: log('lock', peer=pid, members=[[int(m['i']), int(m['j'])] for m in p.lock.members], e4=p.maint.est, e6=p.m6.est)
-                    if was and not p.lock.locked: log('withdraw', peer=pid)
-                    publish(pid, t2); busy = True
+                if PIPE is None:   # serial receiver (RELLOC_PIPELINE=0): one solve at a time in this thread
+                    it = SQ.pop_r()
+                    while it is not None and t - it[0] > C['max_queue_s']: st['solve_stale'] += 1; it = SQ.pop_r()
+                    if it is not None:
+                        t_av, pid, dec, i, rank = it; t0 = time.perf_counter(); stt, s = nd.solve_pair(pid, dec, i); dt = time.perf_counter() - t0
+                        complete(pid, dec, i, rank, t_av, stt, s, dt * 1e3, {}); busy = True
+                else:              # pipelined: results in pop order first, then pop while the P stage is free and fewer than NFLIGHT are in flight
+                    while PIPE.done: complete_job(PIPE.done.popleft()); busy = True
+                    while PIPE.first_free() and PIPE.in_flight() < C['nflight']:
+                        it = SQ.pop_r()
+                        while it is not None and t - it[0] > C['max_queue_s']: st['solve_stale'] += 1; it = SQ.pop_r()
+                        if it is None: break
+                        submit(it, t); busy = True
             if t - T['est'] >= 0.2:
                 m = nd.estimate_messages(t); tx.send(m); T['est'] = t
                 for pid in list(nd.peers): publish(pid, t)
@@ -417,7 +514,11 @@ def main():
                    'sender_wait_ms_med': float(np.median(tm[:, 0]) * 1e3) if len(tm) else None, 'sender_ms_med': float(np.median(tm[:, 1]) * 1e3) if len(tm) else None,
                    **link_counts(), 'rx_no_calib': st['rx_no_calib'], 'solves': st['solves'], 'solve_stale': st['solve_stale'],
                    'solve_ms_med': float(np.median(list(solve_ms))) if solve_ms else None, 'queue': len(SQ.q), 'lat_min_s': nd.lat_min, 'own_epoch': nd.own_epoch,
-                   'rx_error': st['rx_error'], 'takeoff': air['t_off'] is not None, 'floor_deg': air['floor'], 'peers': {str(p): nd.state(p)['status'] for p in list(nd.peers)}}
+                   'rx_error': st['rx_error'], 'takeoff': air['t_off'] is not None, 'floor_deg': air['floor'], 'peers': {str(p): nd.state(p)['status'] for p in list(nd.peers)},
+                   'nearest_first': dict(nd.n_r1) if C['nearest'] else None,
+                   'pipeline': ({'in_flight': PIPE.in_flight(), 'submitted': PIPE.n_sub, 'done': PIPE.n_done, 'drops': dict(NS), 'c_worker_alive': PIPE.cw.alive() if PIPE.cw is not None else None,
+                                 **({'checked': PIPE.n_check, 'differ': PIPE.n_diff} if PIPE.check else {})}
+                                if PIPE is not None else None)}
             print('[relloc] census ' + json.dumps(msg), flush=True); log('census', **msg)
     ths = [threading.Thread(target=f, name=n, daemon=True) for f, n in ((sender_loop, 'relloc-sender'), (receiver_loop, 'relloc-receiver'), (census, 'relloc-census'))]
     for th in ths: th.start()
@@ -431,6 +532,9 @@ def main():
     except (KeyboardInterrupt, ExternalShutdownException):
         pass
     stop.set(); [th.join(timeout=2.0) for th in ths]
+    if PIPE is not None:
+        try: PIPE.close()
+        except Exception: pass
     try: lc = link_counts()
     except Exception: lc = {}
     tx.close()

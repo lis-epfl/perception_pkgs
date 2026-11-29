@@ -1,4 +1,4 @@
-"""The sender of one drone: every keyframe (5 Hz), triangulate keypoints against the drone's own past keyframes and build the v3 packet.
+"""The sender of one drone: every keyframe (4 Hz since 2026-11-30, RELLOC_KF_HZ; 5 Hz before), triangulate keypoints against the drone's own past keyframes and build the v3 packet.
 
 This is relloc2's orin_pkg/sender_lean.py (round 16) in its deployed configuration (GRAPH=1, PACKET=1, CODEC_V=3, EARLY=0, INTRA=0), turned
 from a benchmark over a sequence file into a class fed one live keyframe at a time, with the parallax rule PT8F6G8 of relloc2 review24/fix
@@ -32,7 +32,7 @@ class LiveSender:
     MEM_MIN = 100; MEM_EVERY = 5; DEAD_MIN = 50; CAPTURE_MODE = 'global'
 
     def __init__(self, ncam, width, height, drone_id, np_max=3000, dev='cuda', reset_on_epoch=True, parmin=6.0, parmin_early=8.0, mem_gate=8.0,
-                 mem_keep_fresh=True):
+                 mem_keep_fresh=True, pad=0):
         self.NC = NC = ncam; self.dev = dev; self.DRONE_ID = int(drone_id); self.reset_on_epoch = reset_on_epoch
         self.K = 2000 // NC
         P_ = np.load(paths.PCA); self.MU = torch.from_numpy(P_['mu'].astype(np.float32)).to(dev); self.BAS = torch.from_numpy(P_['basis'][:32].astype(np.float32)).to(dev)
@@ -53,6 +53,13 @@ class LiveSender:
                    'd0': torch.zeros(NC, NQ, 64, device=dev, dtype=torch.half), 'r0': torch.zeros(NC, NQ, 3, device=dev), 'v0': torch.zeros(NC, NQ, device=dev, dtype=torch.bool),
                    'Rk': torch.zeros(NC, 3, 3, device=dev), 'pk': torch.zeros(NC, 3, device=dev), 'pb': torch.zeros(3, device=dev), 'Rz': torch.zeros(3, 3, device=dev),
                    'sc': torch.zeros(NC, NP, device=dev), 'vq': torch.zeros(NC, NP, device=dev, dtype=torch.bool), 'dq': torch.zeros(NC, NP, 64, device=dev, dtype=torch.half)}
+        # review24 GL "PAD80" (pad=80, off by default): the fp16 similarity product of gcompute on rows of `pad` numbers (the 64 descriptor
+        # values, the 6 epipolar terms, then zeros) instead of 70, a multiple of 16 for the tensor cores: less GPU time (GL A2r, Orin NX: about
+        # 12 ms per keyframe). The zeros add nothing to a dot product, but the product's kernel changes and with it the fp16 rounding: a few
+        # matches tie differently and the packets differ (test_sender_parity.py hash, 2026-11-30: on the workstation and on the Orin).
+        # pad <= 70: the original product (sender_lean's packets).
+        self.PADN = int(pad); zc = max(self.PADN - 70, 0)
+        self.Z2Q = torch.zeros(NC, NQ, zc, device=dev, dtype=torch.half); self.Z2P = torch.zeros(NC, PNX, NP, zc, device=dev, dtype=torch.half)
         self.OUT = {}; self.GR = [None]; self.MEM = {}; self.cmem = float(np.cos(np.radians(1.0)))
         self.HEALTH = []; self.epoch = None
 
@@ -105,7 +112,8 @@ class LiveSender:
         qa = torch.stack([r0[..., 0] ** 2, r0[..., 1] ** 2, r0[..., 2] ** 2, 2 * r0[..., 0] * r0[..., 1], 2 * r0[..., 0] * r0[..., 2], 2 * r0[..., 1] * r0[..., 2]], -1)
         pa = -lam * torch.stack([nrm[..., 0] ** 2, nrm[..., 1] ** 2, nrm[..., 2] ** 2, nrm[..., 0] * nrm[..., 1], nrm[..., 0] * nrm[..., 2], nrm[..., 1] * nrm[..., 2]], -1)
         pa = torch.where(V1[..., None], pa, torch.full_like(pa, -1e3))
-        sim = torch.matmul(torch.cat([d0, qa.half()], -1)[:, None], torch.cat([D1, pa.clamp(min=-6e4).half()], -1).transpose(2, 3))   # (NC, Pn, NQ, NP)
+        if self.PADN > 70: sim = torch.matmul(torch.cat([d0, qa.half(), self.Z2Q], -1)[:, None], torch.cat([D1, pa.clamp(min=-6e4).half(), self.Z2P], -1).transpose(2, 3))   # PAD80
+        else: sim = torch.matmul(torch.cat([d0, qa.half()], -1)[:, None], torch.cat([D1, pa.clamp(min=-6e4).half()], -1).transpose(2, 3))   # (NC, Pn, NQ, NP)
         s12, m12 = sim.max(3); m21 = sim.argmax(2)
         good = (torch.gather(m21, 2, m12) == torch.arange(NQ, device=dev)[None, None]) & v0[:, None, :] & pv[:, :, None]
         nsel = torch.gather(nrm, 2, m12[..., None].expand(-1, -1, -1, 3)); dsel_ = torch.gather(D1, 2, m12[..., None].expand(-1, -1, -1, 64))
