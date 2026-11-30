@@ -104,7 +104,7 @@ def main():
                'takeoff_dz_m': C['dz'], 'parallax_floor_deg': {'until_takeoff_plus_s': C['early_s'], 'early': C['parmin_early'], 'after': C['parmin']},
                'memory': {'store_gate_deg': C['mem_gate'], 'keeps_fresh_depths': True}, 'log_dir': C['log_dir'], 'max_queue_s': C['max_queue_s'],
                'topic_prefix': C['topic'], 'sim_time': C['sim_time'],
-               'xfeat': (f'TensorRT {engine} ({how}' + (f', DLA core {paths.dla_core(engine)})' if paths.dla_core(engine) is not None else ', GPU)')) if engine else f'torch (batched): {how}',
+               'xfeat': (f'TensorRT {engine} ({how}, ' + ('DLA core ' + '+'.join(str(c) for _, c in paths.engine_parts(engine)) if all(c is not None for _, c in paths.engine_parts(engine)) else 'GPU') + ')') if engine else f'torch (batched): {how}',
                'keyframes_hz': C['kf_hz'], 'nearest_first': {'on': C['nearest'], 'min_inliers': C['near_inl']},
                'receiver': ({'pipelined': True, 'in_flight': C['nflight'], 'c_stage': 'worker process' if C['cproc'] else 'thread', 'stream_priority': C['rx_sprio']}
                             if C['pipe'] else {'pipelined': False}), 'sched_block': C['sched_block'], 'mps': mps_state(), 'cpus': sorted(os.sched_getaffinity(0))}
@@ -171,17 +171,19 @@ def main():
     for Bn in range(1, RX.CAMPAIRS + 1): RX.G._get(Bn, K_, K_, False); RX.G._get(Bn, L_, L_, True)
     torch.cuda.synchronize()
     xf = XFeat(top_k=3000); xf.dev = dev; XT = None
-    def load_engine(path):
-        core = paths.dla_core(path)
-        if core is not None:   # the backbone on a DLA (live/xfeat_dla.py: the host polls an event instead of a GPU-side wait)
+    def load_engine(spec):
+        parts = paths.engine_parts(spec)
+        if any(c is not None for _, c in parts):   # the backbone on the DLA, one or both cores (live/xfeat_dla.py: the host polls events)
             from live import xfeat_dla
-            return xfeat_dla.XFeatDLA(xf, path, core)
+            return xfeat_dla.XFeatDLA(xf, parts)
         cwd = os.getcwd()
         try: import xfeat_trt                                                                  # xfeat_trt changes to its own directory
         finally: os.chdir(cwd)
-        return xfeat_trt.XFeatTRT(xf, path)
+        return xfeat_trt.XFeatTRT(xf, spec)
     tried = [engine] if engine else []
-    if engine and how == 'auto' and paths.dla_core(engine) is not None and os.path.exists(os.path.expanduser(paths.ENGINE)): tried.append(os.path.expanduser(paths.ENGINE))
+    if engine and how == 'auto':   # fallbacks when an engine does not load: the single-core DLA engine, then the GPU engine
+        for alt in (os.path.expanduser(paths.ENGINE_DLA), os.path.expanduser(paths.ENGINE)):
+            if alt not in tried and os.path.exists(alt): tried.append(alt)
     for k_, eng_ in enumerate(tried):
         try:
             XT = load_engine(eng_); engine = eng_; break
@@ -190,7 +192,7 @@ def main():
             nxt = tried[k_ + 1] if k_ + 1 < len(tried) else None
             print(f"[relloc] WARNING: TensorRT engine {eng_} not usable ({type(e).__name__}: {e}): XFeat runs {'with ' + nxt if nxt else 'in PyTorch'}", flush=True)
             log('xfeat_fallback', engine=eng_, error=f'{type(e).__name__}: {e}', next=nxt or 'torch')
-    log('xfeat', engine=engine if XT is not None else None, dla_core=paths.dla_core(engine) if XT is not None else None)
+    log('xfeat', engine=engine if XT is not None else None, dla_cores=[c for _, c in paths.engine_parts(engine)] if XT is not None else None)
     from concurrent.futures import ThreadPoolExecutor
     POOL = ThreadPoolExecutor(cal.ncam, thread_name_prefix='relloc-jpeg')
     def decode(raw):   # one serialized image message -> 8-bit grey image (H, W)
@@ -323,7 +325,7 @@ def main():
                 ts, imgs = FQ.popleft()
             t_img = ts * 1e-9; tq = t_img + td; t0 = time.perf_counter()
             while (vb.latest() is None or vb.latest() < tq) and time.perf_counter() - t0 < 0.6 and not stop.is_set(): time.sleep(0.005)
-            P = vb.pose(tq)
+            P = vb.pose(tq); tp = time.perf_counter()
             if P is None: st['kf_no_pose'] += 1; continue
             Rwb, pwb, ep, age, dz = P
             # the take-off latch, once: VIO height above its first pose, or above the VIO origin (its initialisation pose); a VIO restart
@@ -337,24 +339,31 @@ def main():
                 ims = list(POOL.map(decode, imgs))
                 for c, im in enumerate(ims):
                     if im is None or im.shape != (cal.H, cal.W): raise ValueError(f'cam{c}: image {None if im is None else im.shape} != {(cal.H, cal.W)}')
-                t1 = time.perf_counter()
+                t1 = time.perf_counter(); c1 = time.thread_time(); tu = 0.0
                 with torch.cuda.stream(hs):
                     # all cameras in one batch (torch XFeat, or the TensorRT backbone of RELLOC_XFEAT_ENGINE); descriptors and scores
                     # rounded to fp16 as relloc2's md_prep.py stored them
-                    x = torch.from_numpy(np.stack(ims)).float()[:, None].to(dev)
-                    O = XT.detect(x, top_k=3000) if XT is not None else xf.detectAndCompute(x, top_k=3000)
+                    x = torch.from_numpy(np.stack(ims)).float()[:, None].to(dev); ta = time.perf_counter()
+                    O = XT.detect(x, top_k=3000) if XT is not None else xf.detectAndCompute(x, top_k=3000); tb = time.perf_counter()
                     feats = []
                     for c, o in enumerate(O):
-                        kp = o['keypoints'].cpu().numpy().astype(np.float32); bear = cal.unproject(c, kp.astype(np.float64)).astype(np.float32)
+                        kp = o['keypoints'].cpu().numpy().astype(np.float32); u0 = time.perf_counter(); bear = cal.unproject(c, kp.astype(np.float64)).astype(np.float32); tu += time.perf_counter() - u0
                         feats.append((o['descriptors'].half().clone(), o['scores'].half().float().clone(), torch.from_numpy(bear).to(dev), kp))
+                    tc = time.perf_counter()
                     Rm = Rwb.as_matrix(); eul = Rwb.as_euler('ZYX')
                     R_ = np.stack([Rm @ cal.R_bc[c] for c in range(cal.ncam)]).astype(np.float32); p_ = np.stack([pwb + Rm @ cal.p_bc[c] for c in range(cal.ncam)]).astype(np.float32)
                     pb = np.asarray(pwb, np.float32).astype(float); yaw = float(np.float32(eul[0])); rp = np.array([eul[2], eul[1]], np.float32).astype(float)
-                    dg, info = S.keyframe(kidx[0], feats, R_, p_, pb, yaw, rp, tq, float(np.float32(age)), ep)   # header time: IMU clock
-                    torch.cuda.current_stream().synchronize()
+                    td_ = time.perf_counter(); dg, info = S.keyframe(kidx[0], feats, R_, p_, pb, yaw, rp, tq, float(np.float32(age)), ep)   # header time: IMU clock
+                    te = time.perf_counter(); torch.cuda.current_stream().synchronize()
             except Exception as ex:
                 st['kf_error'] += 1; log('error', where='sender', err=repr(ex)); continue
             t2 = time.perf_counter(); k = kidx[0]; kidx[0] += 1; ready_rx.set(); tim.append((t1 - t0, t2 - t1))
+            # where a keyframe's time goes (ms): the wait for a VIO pose newer than the keyframe, JPEG decode, image upload, XFeat (backbone,
+            # incl. the DLA wait; its post-processing is queued), keypoints back + rays (unproject: the CPU part), triangulation + packet
+            # (LiveSender.keyframe), the final stream sync; cpu = the sender thread's own CPU time from decode end to the end
+            prof = {'pose': round(1e3 * (tp - t0), 1), 'dec': round(1e3 * (t1 - tp), 1), 'up': round(1e3 * (ta - t1), 1), 'xf': round(1e3 * (tb - ta), 1),
+                    'kp': round(1e3 * (tc - tb), 1), 'unproj': round(1e3 * tu, 1), 'kf': round(1e3 * (te - td_), 1), 'sync': round(1e3 * (t2 - te), 1),
+                    'cpu': round(1e3 * (time.thread_time() - c1), 1)}
             if info['floor_deg'] != air['floor']:
                 log('floor', k=k, t_kf=tq, deg=info['floor_deg'], prev=air['floor']); print(f"[relloc] parallax floor {info['floor_deg']:g} deg from keyframe {k}", flush=True); air['floor'] = info['floor_deg']
             pose6 = (float(rp[0]), float(rp[1]), yaw, *pb)
@@ -363,7 +372,7 @@ def main():
                 OQ.append({'t': tq, 'dg': dg, 'pose': pose6, 'health': info['hl'] / 255.0, 'epoch': ep, 'k': k})
             else: st['kf_warm'] += 1; st['kf_ground' if air['t_off'] is None else 'kf_hold'] += 1   # processed, not sent: before the latch / in the hold
             log('own_kf', k=k, t_img=t_img, t_kf=tq, epoch=ep, age=age, pose=pose6, sent=sending, n_dg=len(dg), bytes=sum(len(g) for g in dg), wait_ms=1e3 * (t1 - t0), proc_ms=1e3 * (t2 - t1),
-                n_tri=info['n_tri'], n_mem=info['n_mem'], n3=info['n3_packet'], partners=info['n_partners'], health=info['hl'], floor=info['floor_deg'], z=float(pwb[2]), dz=dz)
+                n_tri=info['n_tri'], n_mem=info['n_mem'], n3=info['n3_packet'], partners=info['n_partners'], health=info['hl'], floor=info['floor_deg'], z=float(pwb[2]), dz=dz, prof=prof)
 
     # ---- receiver thread
     SESSION = random.SystemRandom().getrandbits(32); CAL_DG = cal.encode(C['id'], SESSION); PEER_CAL = {}; PEER_SES = {}; solve_ms = collections.deque(maxlen=200)

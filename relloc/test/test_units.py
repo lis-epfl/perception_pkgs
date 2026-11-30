@@ -6,7 +6,7 @@
           stays within 1e-6 deg / 1e-9 m of it on the same sequence after the rotation part is mapped to yaw (both are 0.7 blends)
   lens    unproject with zero lens terms = the 8-number KB4 path bit for bit; reference values with terms (relloc2 review21 md21)
   calib   calibration datagram round trip
-  engine  RELLOC_XFEAT_ENGINE: auto takes the DLA engine at paths.ENGINE_DLA, else the GPU engine at paths.ENGINE, if it exists and the rig is 4 x 1280 x 800, else PyTorch; torch;
+  engine  RELLOC_XFEAT_ENGINE: auto takes the DLA pair paths.ENGINE_DLA2, else the DLA engine paths.ENGINE_DLA, else the GPU engine paths.ENGINE, if it exists and the rig is 4 x 1280 x 800, else PyTorch; torch;
           a path must exist"""
 import os, sys, numpy as np
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -82,9 +82,12 @@ check('own epoch follows the header epoch', ch and nd.own_epoch == 2 and p6.link
 import tempfile
 with tempfile.TemporaryDirectory() as d:
     f = os.path.join(d, 'x.engine'); open(f, 'w').close(); rig = (4, (1280, 800)); yes = lambda p: True; no = lambda p: False
-    gpu_only = lambda p: p == os.path.expanduser(paths.ENGINE)
-    r = [paths.xfeat_backend('', *rig, exists=yes) == (os.path.expanduser(paths.ENGINE_DLA), 'auto'), paths.xfeat_backend('auto', *rig, exists=gpu_only) == (os.path.expanduser(paths.ENGINE), 'auto'),
+    gpu_only = lambda p: p == os.path.expanduser(paths.ENGINE); pair = '+'.join(os.path.expanduser(x) for x in paths.ENGINE_DLA2)
+    single = lambda p: p == os.path.expanduser(paths.ENGINE_DLA) or p == os.path.expanduser(paths.ENGINE)
+    r = [paths.xfeat_backend('', *rig, exists=yes) == (pair, 'auto'), paths.xfeat_backend('auto', *rig, exists=single) == (os.path.expanduser(paths.ENGINE_DLA), 'auto'),
+         paths.xfeat_backend('auto', *rig, exists=gpu_only) == (os.path.expanduser(paths.ENGINE), 'auto'),
          paths.xfeat_backend('auto', *rig, exists=no)[0] is None, paths.dla_core(paths.ENGINE_DLA) == 0, paths.dla_core(paths.ENGINE) is None,
+         [c for _, c in paths.engine_parts(pair)] == [0, 1], paths.engine_parts(os.path.expanduser(paths.ENGINE)) == [(os.path.expanduser(paths.ENGINE), None)],
          paths.xfeat_backend('auto', 2, (512, 512), exists=yes)[0] is None, paths.xfeat_backend('torch', *rig, exists=yes)[0] is None,
          paths.xfeat_backend(f, *rig) == (f, 'RELLOC_XFEAT_ENGINE')]
     for bad in ((os.path.join(d, 'missing.engine'), *rig), (f, 2, (512, 512))):

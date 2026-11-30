@@ -6,7 +6,7 @@ relloc estimates, on every drone, where each other drone's VIO world lies in its
 the relative pose on its GPU. It locks on two agreeing solves, then maintains the estimate with one solve per second.
 
 Since 2026-11-30 the node runs the setup measured on the Orin NX beside the flight VIO (relloc2 review24 round GL, relloc_explained.txt
-7.34-7.35): the GPU shared through a CUDA MPS server with relloc below the VIO, the XFeat backbone in INT8 on DLA core 0, a pipelined
+7.34-7.35, 7.38): the GPU shared through a CUDA MPS server with relloc below the VIO, the XFeat backbone in INT8 on both DLA cores, a pipelined
 receiver (up to 3 requests in flight, the solve's CPU part in a worker process), each received keyframe solved against the nearest own
 keyframe first, keyframes at 4 Hz. Section "GPU sharing and the receiver"; every part can be switched back (table below).
 
@@ -21,7 +21,7 @@ source /opt/ros/humble/setup.bash; source ~/ros2_swarmnxt_ws/install/setup.bash 
 set -a; source relloc/config/relloc.env; set +a              # ROS 2 between the drones, in domain 100 (section "Between the drones")
 export RELLOC=1 RELLOC_FLIGHT_DIR=~/flight_nxt3            # the drone's deploy_vio.py folder
 export RELLOC_6DOF=1                                        # optional: the 6-DoF output drives the lock (section below)
-python3 relloc/scripts/build_xfeat_engine.py --dla         # once per drone: XFeat's backbone in INT8 on DLA core 0 (~3 min)
+python3 relloc/scripts/build_xfeat_engine.py --dla         # once per drone: XFeat's backbone in INT8 on both DLA cores (~3 min)
 python3 relloc/scripts/build_xfeat_engine.py               # optional, once per drone: the GPU (fp16) engine, the fallback
 bash relloc/scripts/mps.sh start                            # BEFORE the VIO starts (section "GPU sharing and the receiver")
 bash relloc/scripts/run_relloc.sh --check                   # prints the resolved settings (xfeat engine, mps server, receiver) and exits
@@ -51,8 +51,8 @@ Raw UDP instead of ROS 2: `export RELLOC_TRANSPORT=udp RELLOC_DEST=192.168.1.106
 | `RELLOC_PARMIN_EARLY_S` | 8 | seconds after the latch at which the floor changes to `RELLOC_PARMIN_DEG` |
 | `RELLOC_PARMIN_DEG` | 6 | the floor after the change |
 | `RELLOC_MEM_GATE_DEG` | 8 | a keyframe becomes a camera's depth memory only when at least 100 of its points reach this parallax, and only those points are stored. 0 = no gate |
-| `RELLOC_XFEAT_ENGINE` | auto | `auto`: XFeat's backbone runs on the DLA engine at `~/relloc_engines/xfeat_b4_800x1280_dla0_int8.engine` when it exists (`build_xfeat_engine.py --dla`), else on the GPU engine at `~/relloc_engines/xfeat_b4_800x1280_fp16.engine` (`build_xfeat_engine.py`), else in PyTorch with a warning; an engine that does not load falls back to the next. `dla` / `gpu`: that engine (required); `torch`: PyTorch; a path: that engine (a file name with `_dla<k>` runs on DLA core k) |
-| `RELLOC_DLA_CORE` | from the engine name | the DLA core of a DLA engine (0 or 1) |
+| `RELLOC_XFEAT_ENGINE` | auto | `auto`: XFeat's backbone runs on both DLA cores, two images on each (`~/relloc_engines/xfeat_b2_800x1280_dla0_int8.engine` + `..._dla1_int8.engine`, from `build_xfeat_engine.py --dla`) when both exist; else on DLA core 0 alone (`xfeat_b4_800x1280_dla0_int8.engine`, `--dla --single`); else on the GPU (`xfeat_b4_800x1280_fp16.engine`, `build_xfeat_engine.py`); else in PyTorch with a warning. An engine that does not load falls back to the next. `dla2` / `dla` / `gpu`: that engine (required); `torch`: PyTorch; a path, or two joined by `+`: those engines (a file name with `_dla<k>` runs on DLA core k) |
+| `RELLOC_DLA_CORE` | from the engine name | the DLA core of a single DLA engine (0 or 1) |
 | `RELLOC_KF_HZ` | 4 | keyframes per second (the image sets on a 1/RELLOC_KF_HZ grid: at 30 Hz cameras 4 Hz keeps 7 and 8 sets apart in turn). 5 = before 2026-11-30 |
 | `RELLOC_PIPELINE` | 1 | 1 = the pipelined receiver (section "GPU sharing and the receiver"); 0 = one solve at a time in the receiver thread, as before 2026-11-30 |
 | `RELLOC_NFLIGHT` | 3 | pipelined receiver: requests in flight (one per stage) |
@@ -116,10 +116,13 @@ relloc_explained.txt 7.34 J-L and 7.35 G; harness GL/orin/zse and GL/orin/tdm):
   orin_dump.solve line for line (checked field by field against it: `RELLOC_PIPE_CHECK=1 RELLOC_NFLIGHT=1` runs the serial solve beside
   every pipelined one and logs `pipe_check`). Measured: every search and maintenance request served, none stale, the sender never late;
   relloc's response +18-28 ms over relloc alone; the VIO's image hand-off +0.3-0.45 ms (p50).
-- **XFeat's backbone on DLA core 0** (INT8, the first and last layers on the GPU; `build_xfeat_engine.py --dla`): GPU busy in the worst
-  case 0.62 instead of 0.72-0.74; locks form from the same keyframe pairs, lock time equal or better; packets leave ~50 ms later (the DLA
-  is slower than the GPU); the VIO's cost unchanged in the worst case and halved in the lock trials. The keypoints move (INT8): 86 % within
-  1 px of the fp16 GPU engine's. The host polls an event while the DLA works (a stream sync there keeps the GPU's load counter busy).
+- **XFeat's backbone on the DLA** (INT8, the first and last layers on the GPU; `build_xfeat_engine.py --dla`): GPU busy in the worst
+  case 0.62 instead of 0.72-0.74; locks form from the same keyframe pairs, lock time equal or better; the VIO's cost unchanged in the
+  worst case and halved in the lock trials (measured with the backbone on DLA core 0). The keypoints move (INT8): 86 % within 1 px of the
+  fp16 GPU engine's. The host polls an event while the DLA works (a stream sync there keeps the GPU's load counter busy). Since
+  2026-11-30 the backbone runs on both DLA cores, two images each, at the same time: its keypoints, scores and descriptors are identical
+  to those of the single-core engine (160 of 160 images), the backbone takes 69 instead of 108 ms per keyframe on an idle board, the sender
+  ~45 ms less (see "Tested"), at +0.02-0.03 GPU busy (each engine runs its first and last layers on the GPU).
 - **Nearest first** and **4 Hz** cut the receiver's work. In relloc2's replays (GL/sched) the nearest-first rule took 31-58 % fewer
   LighterGlue solves per searched peer; lock recall -0.0 points on the drones' recordings (one wrong lock against none), -0.7 on EuRoC,
   ~0 on TUM-VI and UZH-FPV; lock time unchanged. 4 Hz was the user's choice for the GPU load (relloc2 KS2: about a third less load).
@@ -150,6 +153,11 @@ The log has one JSON object per line: `own_kf` (every keyframe: pose, height abo
 not), `takeoff` (the latch), `floor` (each change of the floor), `peer_kf` (every received header), `solve` (every solve: inliers,
 margin, 4-DoF and 6-DoF values), `lock`, `withdraw`, `output`, and a `census` every 5 s. With the drones' motion capture this is enough
 to grade a flight offline.
+
+Every `own_kf` line of the log carries `prof`, where the keyframe's time went (ms): `pose` (the wait for a VIO pose newer than the
+keyframe), `dec` (JPEG decode), `up` (image upload), `xf` (XFeat's backbone, incl. the DLA), `kp` (keypoints back and their rays; `unproj`
+the CPU part), `kf` (triangulation and packet), `sync`, `cpu` (the sender thread's own CPU). A keyframe set that arrives while one waits
+replaces it (`kf_dropped_busy` in the census): the sender keeps up when `wait_ms + proc_ms` stays under the keyframe period (250 ms).
 
 ## Between the drones
 
@@ -285,7 +293,7 @@ relloc_node.py        the node
 live/                 new code: sender.py (relloc2's sender_lean.py as a class, with the parallax rule), receiver.py (node15.Node + the 6-DoF
                       estimate + nearest first), six.py, vio.py (pose at the image instant), calib.py (flight folder, calibration datagram), lens.py,
                       transport.py (between the drones: ROS 2 or UDP), pipe.py + cworker.py + pipe_cuda.py (the pipelined receiver),
-                      xfeat_dla.py (XFeat's backbone on a DLA)
+                      xfeat_dla.py (XFeat's backbone on one or both DLA cores)
 core/                 relloc2 modules, byte-identical copies (md5 below): the evaluated receiver, lock rule, codec
 third_party/          XFeat + LighterGlue (verlab/accelerated_features e92685f, Apache-2.0: modules and weights unchanged)
 config/relloc.env     the flags
@@ -297,8 +305,9 @@ test/                 test_units.py, test_sender_parity.py, test_ros2_transport.
 0af5173cf243, `node15.py` 7a4f9339c890, `orin_dump.py` 9099bc2efefd, `packet_codec.py` 736ce588e7ef, `rig15.py` ac8fd1064250, `rule15.py`
 75f995f0507a, `score_jit.py` 6440e24dae03, `solver.py` eca1e7c2ad9a, `xfeat_trt.py` 157675155eda, `data/desc_pca_tumvi.npz` 2e4d21ed009b,
 `data/xfeat_b4_800x1280.onnx` 3c7e56cbba02. `data/desc_pca_tumvi.npz` is the PCA basis of the descriptors, `data/xfeat_b4_800x1280.onnx`
-the XFeat backbone for TensorRT, `data/xfeat_b4_int8.calib` (b44462c27a28, new) the INT8 scales of the DLA engine (TensorRT 10.3 entropy
-calibration on recorded drone frames, the cache of relloc2 review24 GL A2).
+the XFeat backbone for TensorRT, `data/xfeat_b2_800x1280.onnx` (560bd6e8da35, new) the same backbone for two images (the DLA pair),
+`data/xfeat_b4_int8.calib` (b44462c27a28, new) the INT8 scales of the DLA engines (TensorRT 10.3 entropy calibration on recorded drone
+frames, the cache of relloc2 review24 GL A2; the batch-2 and batch-4 exports name their tensors alike).
 
 What the live code does differently from relloc2's evaluated replay:
 
@@ -349,6 +358,22 @@ TensorRT 10.3, torch 2.8.0, GPU at 612 MHz), relloc2 `review24/orinfinal` (logs 
 
   Two senders and two receivers on one board are more than a drone runs; the sender's 256 ms there is above the 4-Hz period (250 ms),
   so it skipped one keyframe in eight. The gate checks (take-off latch, first sent keyframe, receiver, floor switch) pass in every run.
+- The backbone on both DLA cores (the pushed default since the second commit of 2026-11-30): XFeat's output identical to the single-core
+  engine's on 160 of 160 images (40 image sets of both s3 recordings); the sender's time per keyframe (p50 / p90 ms, from the `prof`
+  field):
+
+| | backbone on DLA core 0 | on both DLA cores | backbone on the GPU (fp16) |
+|---|---|---|---|
+| one node alone: XFeat / whole keyframe | 112 / 201 (208) | 71 / 163 (170) | 56 / 143 (150) |
+| one node beside the flight VIO: XFeat / whole keyframe | 120 / 228 (239) | 78 / 182 (198) | |
+| keyframes skipped beside the VIO (185 s) | 4 of 737 | 4 of 737 | |
+| GPU busy, one node beside the VIO (alone) | 0.429 (0.292) | 0.457 (0.315) | (0.392) |
+| the VIO's hand-off p50 / p90 beside relloc (alone 14.17 / 15.53) | 14.77 / 16.58 | 14.97 / 16.42 ms | |
+
+  The skipped keyframes all fall in the first second (the first keyframe takes 0.8-1.0 s: the triangulation graph is captured and the
+  engines warm up), on the ground; none after it with the pair. Two nodes on one Orin (both nodes on both DLA cores, shared): first lock
+  1.23 / 0.92 s after the sender's lift-off, 0 wrong locks, held 4.0 / 7.2 and 3.6 / 7.1 cm, gate 8 of 8, skipped 28 and 12 of ~410
+  (single core per node: 49 and 42), GPU busy 0.62 (0.55).
 - One drone's setup: the flight VIO (r41 build, GPU tracking, swarm-nxt's `OV_AFFINITY=0-7:4-7`, MPS client priority 0) on nxt3's s3
   recording, and one relloc node started by `run_relloc.sh` (cpus 4-7, nice 5, MPS priority 1, DLA engine; nxt3 only, so its receiver had
   no peer), in one MPS server, against the VIO alone: the VIO's image hand-off p50 / p90 / p99 14.17 / 15.53 / 24.81 ms alone, 14.74 /

@@ -1,8 +1,11 @@
-"""XFeat with its backbone on a DLA (review24 GL "DLA setup", relloc_explained.txt 7.35 G): the TensorRT engine from
-scripts/build_xfeat_engine.py --dla (INT8 on DLA core 0; the layers the DLA cannot run, the first and last ones, fall back to the GPU) and
-the original post-processing in torch (core/xfeat_trt.XFeatTRT.post, unchanged). detect(x) returns what XFeatTRT.detect returns.
-How the host waits (GL A2r XF_WAIT=evpoll): after the engine is queued the host polls a CUDA event (1-ms sleeps) and queues the
-post-processing only once the backbone is done. A stream sync or a GPU-side wait during a DLA task keeps the GPU's load counter busy
+"""XFeat with its backbone on the DLA (review24 GL "DLA setup", relloc_explained.txt 7.35 G, 7.38): TensorRT engines from
+scripts/build_xfeat_engine.py --dla (INT8; the layers a DLA cannot run, the first and last ones, fall back to the GPU) and the original
+post-processing in torch (core/xfeat_trt.XFeatTRT.post, unchanged). detect(x) returns what XFeatTRT.detect returns.
+One engine (four images on one DLA core) or two (two images on each DLA core, run at the same time on their own CUDA streams: GL A2r
+Table 6 measured the backbone at 50 instead of 91 ms per keyframe, with the single engine's keypoints and descriptors). The outputs of the
+engines are joined in camera order before the post-processing.
+How the host waits (GL A2r XF_WAIT=evpoll): after the engines are queued the host polls a CUDA event per engine (1-ms sleeps) and queues
+the post-processing only once every backbone is done. A stream sync or a GPU-side wait during a DLA task keeps the GPU's load counter busy
 (~55 % in GL A2r) and holds the stream; the poll leaves the GPU free for the VIO and the receiver meanwhile. Results do not depend on it."""
 import os, sys, time
 import torch
@@ -41,20 +44,35 @@ class DLAEngine:
 
 
 class XFeatDLA:
-    def __init__(self, xf, engine, core=0, poll_s=0.001):
+    def __init__(self, xf, parts, poll_s=0.001):
+        """parts: [(engine file, DLA core)], one or two engines; their static batch sizes must add up to the cameras."""
         cwd = os.getcwd()
         try: import xfeat_trt   # changes to its own directory
         finally: os.chdir(cwd)
         self.base = xfeat_trt.XFeatTRT.__new__(xfeat_trt.XFeatTRT)   # its post-processing, without loading an engine
         from modules.interpolator import InterpolateSparse2d
         self.base.xf = xf; self.base.interp = InterpolateSparse2d('bicubic'); self.base.near = InterpolateSparse2d('nearest'); self.base.bil = InterpolateSparse2d('bilinear')
-        self.E = DLAEngine(engine, core); self.poll_s = float(poll_s); self.xf = xf
+        if isinstance(parts, str): parts = [(parts, 0)]
+        self.E = [DLAEngine(p, c) for p, c in parts]; self.nb = [int(e.engine.get_tensor_shape(e.inputs[0])[0]) for e in self.E]
+        self.S = [torch.cuda.Stream(priority=torch.cuda.Stream.priority_range()[1]) for _ in self.E] if len(self.E) > 1 else None
+        self.poll_s = float(poll_s); self.xf = xf
 
     @torch.inference_mode()
     def detect(self, x, top_k=3000, thr=0.05):
         B, _, H1, W1 = x.shape
-        o = self.E(img=x.float())
-        ev = torch.cuda.Event(); ev.record()
-        while not ev.query(): time.sleep(self.poll_s)
+        assert B == sum(self.nb), f'{B} images for engines of batch {self.nb}'
+        if self.S is None:
+            o = self.E[0](img=x.float()); evs = [torch.cuda.Event()]; evs[0].record()
+        else:
+            cur = torch.cuda.current_stream(); xs = x.float(); outs = []; evs = []; b0 = 0
+            for e, s_, nb in zip(self.E, self.S, self.nb):
+                s_.wait_stream(cur)                                    # the input upload is on the current stream
+                with torch.cuda.stream(s_):
+                    outs.append(e(img=xs[b0:b0 + nb])); ev = torch.cuda.Event(); ev.record(s_); evs.append(ev)
+                b0 += nb
+        while not all(ev.query() for ev in evs): time.sleep(self.poll_s)
+        if self.S is not None:
+            for s_ in self.S: torch.cuda.current_stream().wait_stream(s_)   # already done (polled): orders the allocator's reuse, costs nothing
+            o = {k: torch.cat([oo[k] for oo in outs], 0) for k in outs[0]}
         M1, K1, Hr = o['feats'].float(), o['kpts'].float(), o['heat'].float()
         return self.base.post(M1, K1, Hr, H1, W1, top_k, thr)
