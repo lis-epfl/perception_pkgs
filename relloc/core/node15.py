@@ -68,7 +68,7 @@ class Peer:
         self.events = []      # log of (time, kind, info)
         self.clock_off = None  # own clock - peer clock + minimum latency: minimum over the last clock_win s of received keyframe headers
         self._clk = collections.deque(); self.clock_win = clock_win; self.kf_ttl = kf_ttl; self.done_keep = done_keep
-        self.next_maint = None; self.last_maint = None; self.t_lock = None
+        self.next_maint = None; self.last_maint = None; self.t_lock = None; self.last_maint_tp = None   # last_maint_tp: graph mode (maint_free)
         self.buf = {}         # round 16 (behaviour A): decoded received keyframes still open for pairing with own keyframes processed later
         self.pend = None      # round 16: the maintenance keyframe waiting for a nearer own keyframe
         self.n_bad = 0; self.n_dup = 0; self.n_stale = 0; self.n_late = 0
@@ -117,7 +117,7 @@ class Node:
     def __init__(self, codec, solve_fn, own, own_times, win=0.25, deadline=0.010, rule=None, clock_free=True, lat_min=0.09, pf_gate=0, prefilter=None,
                  own_id=None, vote=None, set_dir=None, rig='drone4', set_rig=None, set_health=None, own_fx=None, maint_period=1.0, maint_tol=0.1, maint_late=0.15,
                  deadline_cap=0.19, deadline_margin=0.005, cand_cap=None, clock_win=10.0, kf_ttl=1.0, repair=True, buf_max=64, pair_protocol=True, link_kw=None,
-                 maint='blend', maint_kw=None):
+                 maint='blend', maint_kw=None, maint_free=False):
         # round 20: maint = the post-lock estimator of every peer added without its own. 'blend' = rule15.Maintenance (0.7 blend, 1 packet/s;
         # the configuration of every replayed number and parity test). 'kalman' = rule15.KalmanMaintenance (filter with an adaptive solve
         # rate: every keyframe after a (re)lock until converged, then 1 packet/s). maint_kw: extra options of that class.
@@ -136,6 +136,9 @@ class Node:
         self.maint_period = maint_period; self.maint_tol = maint_tol; self.maint_late = maint_late; self.deadline_cap = deadline_cap; self.deadline_margin = deadline_margin
         self.cand_cap = cand_cap; self.clock_win = clock_win; self.kf_ttl = kf_ttl; self.own_epoch = 0
         self.repair = repair and not cand_cap; self.buf_max = buf_max; self.pair_protocol = pair_protocol; self.link_kw = link_kw or {}   # repair: behaviour A (own_ready); cand_cap emulates the round-15 node
+        # graph mode (relloc RELLOC_GRAPH=1): a locked peer may arrive as a 1-Hz keyframe stream at any phase, so maintenance takes the
+        # first peer keyframe at least 0.75 period after the previous maintenance keyframe instead of the lock-phased 0.25-s window
+        self.maint_free = bool(maint_free)
     def add_peer(self, pid, calib, maint=None, rig=None, codec=None):
         rig = rig or self.rig; rule = self.rule if rig == self.rig else rule15.RULES15[rule15.RIG_OF[rig]]
         assert codec is not None or rig == self.rig, 'a peer of another rig needs its own codec (image size -> pixel bits)'
@@ -200,6 +203,9 @@ class Node:
         are not decoded."""
         if p.next_maint is None: return True
         per = self._mper(p, tp)
+        if self.maint_free:
+            if p.last_maint_tp is None or tp - p.last_maint_tp >= 0.75 * per: p.last_maint_tp = tp; return True
+            return False
         if p.last_maint is not None: p.next_maint = min(p.next_maint, p.last_maint + per)
         while p.next_maint + self.maint_late < tp: p.next_maint += per
         if tp >= p.next_maint - self.maint_tol: p.last_maint = p.next_maint; p.next_maint += per; return True
@@ -290,6 +296,15 @@ class Node:
             if p.link is not None: p.link.own_withdraw(t)
         elif p.link is not None and out is not None and (prev is None or not np.array_equal(prev, out)): p.link.own_update(t, out)
         return out
+    def drop_lock(self, pid, t, why='graph'):
+        """graph mode: drop the lock on pid as a withdrawal does (expired without a refresh, or the weakest edge of a failed loop); the
+        pair searches again when its keyframes arrive."""
+        p = self.peers.get(pid)
+        if p is None or not p.lock.locked: return False
+        p.lock.reset(); p.maint.reset(); p.next_maint = None; p.last_maint = None; p.last_maint_tp = None; p.t_lock = None
+        p.events.append((t, 'withdraw', why))
+        if p.link is not None: p.link.own_withdraw(t)
+        return True
     # ---- round 16: pair protocol (rule15.PairLink; packet_codec estimate datagrams) ----
     def on_estimate(self, dgram, t):
         """a peer's estimate datagram (Codec.decode_est); ignored unless addressed to this drone by a known peer. Returns True if used."""

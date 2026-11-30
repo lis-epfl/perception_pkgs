@@ -1,0 +1,144 @@
+#!/usr/bin/env python3
+"""Graph mode (live/graph.py) on a fake node: transforms, heartbeat codec, own edges (lock, refresh, withdraw, expiry), adopted and chained
+transforms, the three path rules, loop checks (pass / fail and which edge goes), ranking (number, signal with threshold and hysteresis),
+the 2 + 2 jobs and the subscriptions they ask for, VIO epochs. CPU only, no ROS.  usage: python3 test/test_graph.py"""
+import os, sys, math, random
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
+import numpy as np
+from live import graph as G
+
+FAILS = []
+def check(name, ok, detail=''):
+    print(('ok    ' if ok else 'FAIL  ') + name + ('' if ok else f'  ({detail})')); (None if ok else FAILS.append(name))
+def close(a, b, tol=1e-6): return all(abs(x - y) <= tol for x, y in zip(a, b))
+
+
+class Obj:
+    def __init__(self, **kw): self.__dict__.update(kw)
+
+class FakeNode:
+    """node15 as the graph sees it: peers with lock / maint / t_lock / epoch / link, and drop_lock."""
+    def __init__(self): self.peers = {}; self.drops = []
+    def lock(self, pid, X, t, sy=0.05, epoch=0):
+        self.peers[pid] = Obj(lock=Obj(locked=True, members=[{'sy': sy}, {'sy': sy}]), maint=Obj(est=np.array(X, float), t_gate=t), t_lock=t, epoch=epoch, link=None)
+    def refresh(self, pid, X, t): p = self.peers[pid]; p.maint.est = np.array(X, float); p.maint.t_gate = t
+    def withdraw(self, pid): p = self.peers[pid]; p.lock.locked = False; p.maint.est = None
+    def drop_lock(self, pid, t, why): self.drops.append((pid, why)); self.withdraw(pid); return True
+
+
+def world(seed=1, n=6):
+    r = random.Random(seed); return {i: (r.uniform(-180, 180), r.uniform(-5, 5), r.uniform(-5, 5), r.uniform(-0.5, 0.5)) for i in range(n)}
+
+def true_X(W, a, b): return G.x_compose(G.x_inverse(W[a]), W[b])          # b's world into a's
+
+def mkgraph(me, nd, **kw):
+    logs = []; g = G.Graph(me, nd, G.Cfg(**kw), lambda kind, **k: logs.append((kind, k)), session=1000 + me)
+    return g, logs
+
+def hb_from(other, t, pos, epoch=0, S=(), U=(), dropped=()):
+    """the heartbeat datagram another drone sends (its own edges from its graph object)."""
+    E = [(p, e.eb if e.eb is not None else 0, e.eid[1], e.X, e.made, e.ref, e.sy, e.checked) for p, e in other.own.items()]
+    return G.encode_hb(other.me, epoch, other.session, t, pos, b'\0' * 6, E, list(dropped), list(S), list(U))
+
+
+def main():
+    W = world(); P = {i: (0.5 * i, 1.0, 1.2) for i in range(6)}          # positions in each drone's own world
+    # transforms
+    X = (33.0, 1.0, -2.0, 0.5); p = (0.3, -0.7, 1.1)
+    check('compose with inverse is identity', close(G.x_apply(G.x_compose(X, G.x_inverse(X)), p), p))
+    check('true transforms chain', close(G.x_compose(true_X(W, 0, 1), true_X(W, 1, 2)), true_X(W, 0, 2), 1e-9))
+    # heartbeat codec
+    hb = G.encode_hb(3, 260, 99, 12.5, (1, 2, 3), bytes(range(6)), [(6, 1, 7, (10.0, 1.0, 2.0, 3.0), 10.0, 12.0, 0.04, True)], [5, 9], [6, 10], [1])
+    h = G.decode_hb(hb)
+    check('heartbeat round trip', h is not None and h['drone'] == 3 and h['epoch'] == 260 % 256 and h['edges'][0]['peer'] == 6 and h['edges'][0]['lid'] == 7
+          and abs(h['edges'][0]['age_ref'] - 0.5) < 1e-5 and h['edges'][0]['checked'] and h['dropped'] == [5, 9] and h['S'] == [6, 10] and h['U'] == [1]
+          and h['mac'] == bytes(range(6)), str(h))
+    check('heartbeat size 37 + 33 per edge + lists', len(hb) == 37 + 33 + 1 + 4 + 1 + 2 + 1 + 1, len(hb))
+    check('not a heartbeat: calibration / keyframe datagrams', not G.is_hb(b'RC' + b'\0' * 40) and not G.is_hb(b'R2' + b'\0' * 40))
+
+    # A (0) locks B (1); B and C (2) each run a graph; C hears A's heartbeat only through ... every drone hears every heartbeat here
+    nA, nB, nC = FakeNode(), FakeNode(), FakeNode()
+    gA, lA = mkgraph(0, nA); gB, lB = mkgraph(1, nB); gC, lC = mkgraph(2, nC)
+    for g, me in ((gA, 0), (gB, 1), (gC, 2)):
+        for o in (0, 1, 2):
+            if o != me: g.heard[o] = {'t': 0.0, 'epoch': 0, 'session': 1000 + o, 'pos': P[o], 'mac': b'\0' * 6, 'edges': {}, 'S': [], 'U': []}
+    t = 1.0
+    nA.lock(1, true_X(W, 0, 1), t)
+    hbA, wA, _ = gA.step(t, P[0], 0)
+    check('own lock becomes an edge, heartbeat at once', 1 in gA.own and hbA is not None and gA.out[1]['kind'] == 'own')
+    gB.on_heartbeat(hb_from(gA, t, P[0]), t + 0.01); gB.step(t + 0.01, P[1], 0)
+    check('the other drone adopts it at once (inverse)', 0 in gB.out and gB.out[0]['kind'] == 'adopted' and close(gB.out[0]['X'], true_X(W, 1, 0), 1e-4), gB.out.get(0))
+    # B locks C; A learns A <- C as a chain through B
+    nB.lock(2, true_X(W, 1, 2), t + 0.5); gB.step(t + 0.5, P[1], 0)
+    gA.on_heartbeat(hb_from(gB, t + 0.5, P[1]), t + 0.51); gA.step(t + 0.51, P[0], 0)
+    check('chain A <- B <- C', 2 in gA.out and gA.out[2]['kind'] == 'chained' and gA.out[2]['hops'] == 2 and close(gA.out[2]['X'], true_X(W, 0, 2), 1e-4), gA.out.get(2))
+    # C locks A: triangle A-B-C, consistent -> every edge checked (seen from C, which holds C<-A and hears A's and B's edges)
+    nC.lock(0, true_X(W, 2, 0), t + 1.0)
+    gC.on_heartbeat(hb_from(gA, t + 1.0, P[0]), t + 1.0); gC.on_heartbeat(hb_from(gB, t + 1.0, P[1]), t + 1.0); gC.step(t + 1.0, P[2], 0)
+    check('consistent triangle: edges checked', any(k == 'graph_loop' and d['ok'] for k, d in lC) and gC.out[1]['checked'], [x for x in lC if x[0] == 'graph_loop'])
+    # an inconsistent triangle: C's lock of A is 0.6 m off -> the weakest edge goes; make C's lock the weakest (larger yaw sigma)
+    nC2 = FakeNode(); gC2, lC2 = mkgraph(2, nC2)
+    for o in (0, 1): gC2.heard[o] = {'t': 0.0, 'epoch': 0, 'session': 1000 + o, 'pos': P[o], 'mac': b'\0' * 6, 'edges': {}, 'S': [], 'U': []}
+    Xbad = true_X(W, 2, 0); Xbad = (Xbad[0], Xbad[1] + 0.6, Xbad[2], Xbad[3])
+    nC2.lock(0, Xbad, t + 1.0, sy=0.15)
+    gC2.on_heartbeat(hb_from(gA, t + 1.0, P[0]), t + 1.0); gC2.on_heartbeat(hb_from(gB, t + 1.0, P[1]), t + 1.0); gC2.step(t + 1.0, P[2], 0)
+    fails = [d for k, d in lC2 if k == 'graph_loop' and not d['ok']]
+    check('wrong lock: loop fails, the weakest (own, sigma larger) is dropped', fails and nC2.drops == [(0, 'loop')] and 0 not in gC2.own, (fails, nC2.drops))
+    gC2.step(t + 1.1, P[2], 0)
+    check('... and the drone still knows A through B (chain)', gC2.out.get(0, {}).get('kind') == 'chained', gC2.out.get(0))
+    # path rules: two routes 0 -> 3: direct (a poor lock, 9 s old: sigma 3 x 3 + 2.25 cm) or via 4 (two fresh good locks: 3 + 3 cm);
+    # 'sum' and 'conf' take the chain, 'hops' the direct edge. (With equal quality a direct edge always wins 'sum': 10 s of drift is 2.5 cm,
+    # less than a second edge's 3 cm, as the graph study found one lock better than a chain of two: 2.4 vs 4.1 cm.)
+    for mode, want in (('sum', 2), ('conf', 2), ('hops', 1)):
+        n = FakeNode(); g, _ = mkgraph(0, n, path=mode)
+        n.lock(3, true_X(W, 0, 3), 0.0, sy=0.15); n.lock(4, true_X(W, 0, 4), 9.0)
+        g.heard[4] = {'t': 9.0, 'epoch': 0, 'session': 1004, 'pos': P[4], 'mac': b'\0' * 6, 'edges': {}, 'S': [], 'U': []}
+        g.heard[3] = {'t': 9.0, 'epoch': 0, 'session': 1003, 'pos': P[3], 'mac': b'\0' * 6, 'edges': {}, 'S': [], 'U': []}
+        e43 = G.Edge(4, 3, true_X(W, 4, 3), 9.0, 9.0, 0.05, (4, 1), False, 0, 0); g.heard[4]['edges'][(4, 1)] = e43
+        g.step(9.0, P[0], 0)
+        check(f"path rule '{mode}': {'the fresh 2-edge chain' if want == 2 else 'the direct (stale) edge'}", g.out[3]['hops'] == want, g.out[3])
+    # expiry: an own edge not refreshed for ttl is dropped through node15
+    n = FakeNode(); g, _ = mkgraph(0, n, ttl=10.0); n.lock(1, true_X(W, 0, 1), 0.0)
+    g.heard[1] = {'t': 10.5, 'epoch': 0, 'session': 1001, 'pos': P[1], 'mac': b'\0' * 6, 'edges': {}, 'S': [], 'U': []}
+    g.step(5.0, P[0], 0); n.refresh(1, true_X(W, 0, 1), 4.0); g.step(13.9, P[0], 0); ok1 = 1 in g.own
+    g.step(14.2, P[0], 0)
+    check('own edge lives 10 s after its last refresh, then dropped', ok1 and n.drops == [(1, 'expired')] and 1 not in g.own, (ok1, n.drops))
+    # withdrawal by node15 maintenance: the edge goes and is announced as dropped
+    n = FakeNode(); g, _ = mkgraph(0, n); n.lock(1, true_X(W, 0, 1), 0.0); g.step(0.0, P[0], 0); lid = g.own[1].eid[1]
+    n.withdraw(1); hb, _, _ = g.step(0.2, P[0], 0); h = G.decode_hb(hb) if hb else None
+    check('withdrawn lock: edge removed, its id in the heartbeat drop list', 1 not in g.own and h is not None and lid in h['dropped'], h)
+    # VIO epoch: an edge to a drone whose epoch changed is not used
+    n = FakeNode(); g, _ = mkgraph(0, n); n.lock(1, true_X(W, 0, 1), 0.0, epoch=0)
+    g.heard[1] = {'t': 0.0, 'epoch': 1, 'session': 1001, 'pos': P[1], 'mac': b'\0' * 6, 'edges': {}, 'S': [], 'U': []}
+    g.step(0.1, P[0], 0)
+    check('edge to a drone whose VIO epoch changed: not used', 1 not in g.out, g.out.get(1))
+
+    # ranking and jobs: 8 other drones, by number; A = 4
+    n = FakeNode(); g, logs = mkgraph(4, n)
+    for o in (0, 1, 2, 3, 5, 6, 7, 8): g.heard[o] = {'t': 0.0, 'epoch': 0, 'session': 1000 + o, 'pos': P[o % 6], 'mac': bytes([o] * 6), 'edges': {}, 'S': [], 'U': []}
+    _, wants, _ = g.step(0.1, P[0], 0)
+    check('by number: top 4 = 3, 5, 2, 6; searches 3 and 5; nothing to update', g.top == [3, 5, 2, 6] and g.S == [3, 5] and g.U == [], (g.top, g.S, g.U))
+    check('subscriptions asked: 4 Hz for the searches, 0 for the others', wants[3] == 4 and wants[5] == 4 and wants[2] == 0 and wants[8] == 0, wants)
+    n.lock(3, (0, 0, 0, 0), 0.2); n.lock(5, (0, 0, 0, 0), 0.2); _, wants, _ = g.step(0.3, P[0], 0)
+    check('after locking 3 and 5: they are updated (1 Hz), 2 and 6 searched (4 Hz)', g.U == [3, 5] and g.S == [2, 6] and wants[3] == 1 and wants[2] == 4, (g.S, g.U, wants))
+    n.lock(2, (0, 0, 0, 0), 0.4); n.lock(6, (0, 0, 0, 0), 0.4); _, wants, _ = g.step(0.5, P[0], 0)
+    check('top 4 all in the graph: searches go below the 4th (1 and 7)', g.S == [1, 7] and g.U == [3, 5], (g.S, g.U))
+    # signal ranking with threshold and hysteresis
+    class FakeRssi:
+        mac = b'\1' * 6
+        def __init__(self): self.v = {}
+        def get(self, mac): return self.v.get(mac)
+    R = FakeRssi(); n = FakeNode(); g, _ = mkgraph(4, n, rank='rssi', hyst_db=3.0, thr_dbm=-80.0); g.rssi = R
+    for o in (0, 1, 2, 3, 5, 6): g.heard[o] = {'t': 0.0, 'epoch': 0, 'session': 1000 + o, 'pos': P[o % 6], 'mac': bytes([o] * 6), 'edges': {}, 'S': [], 'U': []}
+    R.v = {bytes([o] * 6): v for o, v in {0: -60, 1: -62, 2: -64, 3: -66, 5: -68, 6: -85}.items()}
+    g.step(0.1, P[0], 0); t1 = list(g.top)
+    R.v[bytes([5] * 6)] = -63.5; g.step(0.2, P[0], 0); t2 = list(g.top)    # 5 is 2.5 dB above 3 (the weakest): below the hysteresis
+    R.v[bytes([5] * 6)] = -62.5; g.step(0.3, P[0], 0); t3 = list(g.top)    # 3.5 dB above: replaces 3
+    check('signal: top 4 strongest; below threshold excluded', t1 == [0, 1, 2, 3] and 6 not in g.ranking(0.3)[1], t1)
+    check('signal: 3-dB hysteresis (2.5 dB keeps, 3.5 dB swaps)', t2 == [0, 1, 2, 3] and t3 == [0, 1, 5, 2], (t2, t3))
+    print(f'\n{len(FAILS)} failed' if FAILS else '\nall graph checks passed')
+    return 1 if FAILS else 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

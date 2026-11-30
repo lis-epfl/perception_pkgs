@@ -239,6 +239,63 @@ minus source time: the one-way delay when the drones' clocks agree) and the take
 `rx_peer` gives, per peer and for both transports, the datagrams received by kind (`kf`, `est`, `cal`) and node15's drops (`late`: after
 the keyframe was decoded; `dup`, `stale`, `bad`).
 
+## Graph mode (RELLOC_GRAPH=1)
+
+Off by default: with `RELLOC_GRAPH=0` the node behaves as before (every drone subscribes to every other drone's keyframes and searches
+every peer). With `RELLOC_GRAPH=1` (and `RELLOC_TRANSPORT=ros2`) each drone runs the shared-lock graph decided on 17-18 Nov 2026 (relloc2
+explain 8.11), with best-guess settings: the strategy study that was to choose them was paused (30 Nov).
+
+- **Topics** (in `RELLOC_ROS_DOMAIN`): `/relloc/ctl/d<id>` carries the calibration, the heartbeat and the pair-protocol estimates, and every
+  drone subscribes to every other drone's. `/relloc/kf4/d<id>` carries every keyframe, `/relloc/kf1/d<id>` every 4th (about 1 per second).
+  A drone subscribes to another drone's 4-Hz topic while searching it, to its 1-Hz topic while updating it, and to neither otherwise: the
+  subscription is the request, so keyframes go only to the drones that asked. A switch keeps the old subscription until the new one
+  delivers (at most 1.5 s). Two drones on the ad-hoc link (30 Nov, rt_match test): a new subscription delivered after 8-12 ms (median),
+  26-93 ms (p99), 0 timeouts in 600, also under radio load like 6 drones taking off.
+- **Heartbeat**: 10 Hz (`RELLOC_HB_HZ`) on the control topic, and at once (at least 50 ms apart) when an own lock is made, refreshed or
+  dropped: drone, VIO epoch, session, position in its own VIO world, radio MAC, its live locks (37 B + 33 B per lock).
+- **Locks are edges**, used at once by every drone that hears them (no reverse-lock confirmation needed); one lock serves both directions.
+  An edge lives `RELLOC_GRAPH_TTL_S` (10 s) after its last refresh (an agreeing maintenance solve). An own lock not refreshed in time is
+  dropped and its pair searched again when needed. Edges to a drone whose VIO restarted are not used.
+- **Ranking** of the drones heard in the last second: on an ad-hoc (IBSS) interface (`RELLOC_GRAPH_RANK=auto` finds it; or
+  `RELLOC_RADIO_IF`) by signal (`iw ... station dump`, smoothed over 1 s) above `RELLOC_GRAPH_THR_DBM` (-80), with
+  `RELLOC_GRAPH_HYST_DB` (3 dB) of hysteresis on the top 4. Infrastructure Wi-Fi (the AmpliFi) gives no signal per drone: there the
+  nearest drone number comes first.
+- **Jobs**, from the top 4 (`RELLOC_GRAPH_TOP`): at most 2 searches (`RELLOC_GRAPH_SEARCH`) of drones outside my graph and at most 2 updates
+  (`RELLOC_GRAPH_UPDATE`) of members of my graph among the 4; searches go below the 4th when fewer than 2 of the 4 are outside my graph. No
+  search timeout, cooldown or rotation. An update of a member I hold no lock on is a 1-Hz search that may lock it. Maintenance takes any
+  peer keyframe at least 0.75 s after the previous one (a 1-Hz stream arrives at any phase; node15 `maint_free`).
+- **Loops** are checked after use: every triangle of live edges with an unchecked edge, residual at the three drones' positions
+  <= `RELLOC_GRAPH_LOOP_CM` (25) and <= `RELLOC_GRAPH_LOOP_DEG` (2): its edges are checked; otherwise the weakest edge (largest sigma) is
+  dropped (an own lock with node15 `drop_lock`, another drone's ignored from then on). Two-way agreement (pair protocol `confirmed`) also
+  checks an edge.
+- **Paths**: the transform to every drone in the graph is composed along the least summed sigma (`RELLOC_GRAPH_PATH=sum`; `hops` = fewest
+  edges, `conf` = the best worst edge), sigma = 3 cm x clip(the lock's median yaw sigma / 0.05, 0.5, 3) + 0.25 cm per second since its last
+  refresh (an assumed model; drones drift about 3 cm in 12 s).
+- **Outputs**: `<prefix>/peer<k>/transform` and `transform_4dof` for every drone in the graph (own lock, adopted = another drone's lock
+  inverted, or chained), `transform_6dof` for own locks, `position` at 10 Hz from the heartbeats. The status JSON adds `graph` (top 4,
+  searches, updates, live edges, per drone kind / hops / checked / sigma, counters, signal per drone on ad-hoc); the log adds `graph_edge`,
+  `graph_drop`, `graph_loop`, `graph_jobs`, `output_graph`; the census `graph`.
+- **Why these settings**: path `sum`: one lock beats a chain of two (2.4 vs 4.1 cm in the graph study) and it weighs freshness; loop
+  25 cm / 2 deg: correct drone triangles reach 10.9 cm / 0.57 deg at p99 (graph study Table 3), the margin covers 10 s of unrefreshed drift,
+  and the gross wrong locks (0.7-1.9 m look-alikes) are far above; hysteresis 3 dB: heading alone moves the signal 3-6 dB (18 Nov bench);
+  threshold -80 dBm: the bench links at 2-6 m were -62 to -73 dBm.
+- `RELLOC_LOCAL_LOCALHOST=1` (with its own `RELLOC_ROS_DOMAIN`): the node's own ROS 2 context is localhost-only, its radio context is not, so
+  only relloc's radio part announces itself on the radio. Not tested with the flight stack.
+- Tests (30 Nov): `test/test_graph.py` (23 checks: transforms, heartbeat, own edges, adoption, chains, the three path rules, loops,
+  expiry, epochs, ranking, hysteresis, jobs); the transport with real ROS 2 on one computer (discovery, requests, the 4 -> 1 Hz switch without
+  a gap, 1 Hz = every 4th keyframe). Orin NX (612 MHz, both DLA cores, MPS), live nodes on recorded flights in graph mode
+  (relloc2 review24/orinfinal raw/og2):
+  - two drones (s3 nxt3 + nxt6): heartbeats ~970 each way, none lost; each searched the other at 4 Hz, locked it (+1.75 / +2.07 s after
+    take-off) and moved to the 1-Hz update (subscription switched without a gap); nxt6 knew nxt3 at +1.85 s by adopting nxt3's lock,
+    0.1 s after it; maintenance on the 1-Hz stream refreshed the locks about once a second; against motion capture: locks 1.55 / 1.79 s
+    after the first packet, 4.1 / 6.1 and 4.0 / 6.6 cm (p50 / p90), no wrong lock, no withdrawal (legacy mode on the same play: 1.83 /
+    1.72 s, 4.0 / 7.2 and 3.6 / 7.1 cm). After the locks each drone receives a quarter of the keyframes.
+  - three drones taking off together (s1 nxt3 + nxt6 + nxt10): every drone knew both others 2.1-2.3 s after take-off, often first through
+    an adopted or chained transform; the triangle checks passed (no false failure); when nxt6's recording ended its edges expired after
+    10 s and the others searched it again.
+  - the same with one search at a time (RELLOC_GRAPH_SEARCH=1): each drone learned the third one through a chain of two locks
+    (+2.1 to +2.4 s) and then locked it directly through its 1-Hz update (+3.0 to +3.7 s).
+
 ## The 6-DoF output
 
 The 4-DoF output takes the two VIO worlds to share gravity exactly, so its tilt error is the two VIOs' tilt disagreement. The solver

@@ -1,0 +1,356 @@
+"""The shared-lock graph (RELLOC_GRAPH=1): the user's design of 17-18 Nov 2026 (relloc2 explain 8.11), with best-guess settings.
+
+One Graph per drone, in the receiver thread. It knows what reached this drone: its own locks (node15, mirrored as edges), the other
+drones' heartbeats (their edges), and, on an ad-hoc network, the signal of each drone heard.
+
+  heartbeat   10 Hz on the control topic, and at once (>= 50 ms apart) when an own edge is made, refreshed or dropped: drone, VIO epoch,
+              session, position in its own VIO world, its radio MAC, its live edges (peer, peer epoch, lock id, 4-DoF X, ages of
+              making and last refresh, yaw sigma, checked), the lock ids it dropped in the last 2 s, its searches and updates.
+  edges       a lock is an edge, used at once by every drone that hears it (no waiting state, no reverse-lock confirmation); one lock
+              serves both directions. An edge lives ttl (10 s) after its last refresh (a maintenance solve that agreed). An own edge
+              that is not refreshed in time is dropped (node15.drop_lock: the pair searches again when its keyframes arrive).
+  graph       the drones reached through live edges; edges whose drones changed VIO epoch since are not used.
+  ranking     the drones heard in the last second; 'rssi': above the signal threshold, strongest first (signal smoothed over 1 s;
+              drones without a signal reading after them), 'id': nearest drone number first (the infrastructure network gives no
+              signal per drone). A drone of the current top 4 is replaced only by one stronger by more than the hysteresis.
+  jobs        from the top 4: at most 2 searches (drones outside my graph), at most 2 updates (members of my graph among the 4);
+              searches go below the 4th when fewer than 2 of the 4 are outside my graph; no timeout, no cooldown, no rotation.
+              search = the drone's 4-Hz keyframes, update = its 1-Hz keyframes (transport.set_wants; the node's search and
+              maintenance run on whatever arrives: an update of a member without an own lock is a 1-Hz search that may lock it).
+  loops       checked after use: every triangle of live edges with an unchecked edge; residual at the three drones' positions
+              <= loop tolerance and <= 2 deg: its edges are checked; else the weakest edge (largest sigma) is dropped (an own one with
+              node15.drop_lock, another drone's blacklisted here). Two-way agreement (pair protocol 'confirmed') also checks an edge.
+  paths       the transform to every drone in the graph, composed along: 'sum' least summed sigma (default), 'hops' fewest edges,
+              'conf' the path whose worst edge is best.
+  sigma       sigma = 3 cm x clip(lock's median yaw sigma / 0.05, 0.5, 3) + 0.25 cm per second since the last refresh (assumed model).
+Best-guess settings (the strategy study was paused, 30 Nov): path 'sum', loop 25 cm / 2 deg (correct drone triangles: p99 10.9 cm /
+0.57 deg, graph study Table 3; margin for 10 s of unrefreshed drift), hysteresis 3 dB (heading alone moves the signal 3-6 dB), signal
+threshold -80 dBm (bench links at 2-6 m: -62 to -73 dBm)."""
+import math, heapq, struct, subprocess, threading, time, re, collections, os
+import numpy as np
+INF = float('inf')
+MAGIC = b'RH'; VER = 1
+HDR = struct.Struct('<2sBBBBIdfff6sB')     # magic, version, drone, VIO epoch (mod 256), flags, session, time, position x y z, MAC, edges
+EDG = struct.Struct('<BBHfffffffB')        # peer, peer epoch, lock id, yaw deg, x, y, z, age made, age refresh, yaw sigma, checked
+
+
+# ------------------------------------------------------------------ 4-DoF transforms X = (yaw_deg, x, y, z): p_A = Rz(yaw) p_B + t
+def wrap(a): return (a + 180.0) % 360.0 - 180.0
+
+def x_apply(X, p):
+    c, s = math.cos(math.radians(X[0])), math.sin(math.radians(X[0]))
+    return (c * p[0] - s * p[1] + X[1], s * p[0] + c * p[1] + X[2], p[2] + X[3])
+
+def x_compose(X1, X2):                                       # first X2, then X1
+    t = x_apply((X1[0], 0.0, 0.0, 0.0), X2[1:4])
+    return (wrap(X1[0] + X2[0]), t[0] + X1[1], t[1] + X1[2], t[2] + X1[3])
+
+def x_inverse(X):
+    t = x_apply((-X[0], 0.0, 0.0, 0.0), X[1:4])
+    return (wrap(-X[0]), -t[0], -t[1], -t[2])
+
+def dist3(a, b): return math.sqrt((a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2 + (a[2] - b[2]) ** 2)
+
+
+class Cfg:
+    def __init__(self, **kw):
+        self.rank = 'id'; self.path = 'sum'; self.loop_m = 0.25; self.loop_deg = 2.0; self.hyst_db = 3.0; self.thr_dbm = -80.0
+        self.ttl = 10.0; self.top = 4; self.n_search = 2; self.n_update = 2; self.hb_hz = 10.0; self.hb_gap = 0.05; self.hb_live = 1.0
+        self.sigma0 = 0.03; self.drift = 0.0025; self.sy_ref = 0.05; self.drop_list_s = 2.0; self.tau_sig = 1.0; self.radio_if = ''
+        for k, v in kw.items():
+            if not hasattr(self, k): raise AttributeError(k)
+            setattr(self, k, v)
+
+
+class Edge:
+    __slots__ = ('a', 'b', 'X', 'made', 'ref', 'sy', 'eid', 'checked', 'ea', 'eb')
+    def __init__(self, a, b, X, made, ref, sy, eid, checked, ea, eb):
+        self.a, self.b, self.X, self.made, self.ref, self.sy, self.eid, self.checked, self.ea, self.eb = a, b, tuple(float(v) for v in X), made, ref, sy, eid, checked, ea, eb
+    def X_from(self, frm, to):
+        """frm's world into to's world along this edge (X maps b's world into a's)."""
+        return self.X if (to == self.a and frm == self.b) else x_inverse(self.X)
+
+
+# ------------------------------------------------------------------ heartbeat datagram
+def encode_hb(me, epoch, session, t, pos, mac, edges, dropped, S, U, flags=0):
+    b = [HDR.pack(MAGIC, VER, me, epoch & 0xFF, flags, session & 0xFFFFFFFF, t, *pos, mac, len(edges))]
+    for (peer, pep, lid, X, made, ref, sy, chk) in edges:
+        b.append(EDG.pack(peer, pep & 0xFF, lid & 0xFFFF, *X, max(t - made, 0.0), max(t - ref, 0.0), sy if sy == sy else -1.0, int(bool(chk))))
+    b.append(struct.pack('<B', len(dropped)) + b''.join(struct.pack('<H', lid & 0xFFFF) for lid in dropped))
+    b.append(struct.pack('<B', len(S)) + bytes(S) + struct.pack('<B', len(U)) + bytes(U))
+    return b''.join(b)
+
+def is_hb(g): return len(g) >= HDR.size and g[:2] == MAGIC
+
+def decode_hb(g):
+    try:
+        mg, ver, me, ep, fl, ses, t, px, py, pz, mac, n = HDR.unpack_from(g, 0)
+        if mg != MAGIC or ver != VER: return None
+        o = HDR.size; E = []
+        for _ in range(n):
+            peer, pep, lid, yw, x, y, z, am, ar, sy, chk = EDG.unpack_from(g, o); o += EDG.size
+            E.append({'peer': peer, 'pep': pep, 'lid': lid, 'X': (yw, x, y, z), 'age_made': am, 'age_ref': ar, 'sy': sy if sy >= 0 else float('nan'), 'checked': bool(chk)})
+        nd = g[o]; o += 1; D = [struct.unpack_from('<H', g, o + 2 * i)[0] for i in range(nd)]; o += 2 * nd
+        nS = g[o]; S = list(g[o + 1:o + 1 + nS]); o += 1 + nS; nU = g[o]; U = list(g[o + 1:o + 1 + nU])
+        return {'drone': me, 'epoch': ep, 'flags': fl, 'session': ses, 't': t, 'pos': (px, py, pz), 'mac': mac, 'edges': E, 'dropped': D, 'S': S, 'U': U}
+    except (struct.error, IndexError):
+        return None
+
+
+# ------------------------------------------------------------------ signal per drone on an ad-hoc network
+class Rssi:
+    """polls `iw dev <if> station dump` every 0.2 s (no root needed); signal per station MAC, smoothed over tau seconds."""
+    def __init__(self, ifname, tau=1.0, period=0.2):
+        self.ifname = ifname; self.tau = tau; self.period = period; self.sig = {}; self.n_err = 0; self.lock = threading.Lock(); self._run = True
+        self.mac = b'\0' * 6
+        try: self.mac = bytes(int(x, 16) for x in open(f'/sys/class/net/{ifname}/address').read().strip().split(':'))
+        except Exception: pass
+        self.th = threading.Thread(target=self._loop, name='relloc-rssi', daemon=True); self.th.start()
+
+    @staticmethod
+    def detect():
+        """the ad-hoc (IBSS) interface, or ''."""
+        try: out = subprocess.run(['iw', 'dev'], capture_output=True, text=True, timeout=2).stdout
+        except Exception: return ''
+        cur = ''
+        for line in out.splitlines():
+            w = line.split()
+            if len(w) >= 2 and w[0] == 'Interface': cur = w[1]
+            if len(w) >= 2 and w[0] == 'type' and w[1] == 'IBSS': return cur
+        return ''
+
+    def _loop(self):
+        rx = re.compile(r'^\s*signal:\s*(-?\d+)')
+        while self._run:
+            t = time.monotonic()
+            try:
+                out = subprocess.run(['iw', 'dev', self.ifname, 'station', 'dump'], capture_output=True, text=True, timeout=2).stdout; mac = None
+                for line in out.splitlines():
+                    if line.startswith('Station '): mac = bytes(int(x, 16) for x in line.split()[1].split(':'))
+                    else:
+                        m = rx.match(line)
+                        if m and mac is not None:
+                            v = float(m.group(1))
+                            with self.lock:
+                                s = self.sig.get(mac)
+                                if s is None: self.sig[mac] = [v, t]
+                                else: a = 1.0 - math.exp(-max(t - s[1], 0.0) / self.tau); s[0] += a * (v - s[0]); s[1] = t
+                            mac = None
+            except Exception: self.n_err += 1
+            time.sleep(self.period)
+
+    def get(self, mac, max_age=2.0):
+        with self.lock:
+            s = self.sig.get(mac)
+            return None if s is None or time.monotonic() - s[1] > max_age else s[0]
+
+    def close(self): self._run = False
+
+
+# ------------------------------------------------------------------ the graph
+class Graph:
+    def __init__(self, me, nd, cfg, log, session, rssi=None):
+        self.me = me; self.nd = nd; self.c = cfg; self.log = log; self.session = session; self.rssi = rssi
+        self.mac = rssi.mac if rssi is not None else b'\0' * 6
+        self.heard = {}; self.top = []; self.S = []; self.U = []; self.own = {}; self.ownkey = {}; self.lid = 0
+        self.black = {}; self.dropped = {}; self.pos = (0.0, 0.0, 0.0); self.epoch = 0; self.out = {}; self.wants = None
+        self.t_hb = -INF; self.hb_now = False; self.cnt = collections.Counter(); self.last = {}
+
+    # ---------------- own edges: a mirror of node15's locks
+    def sync_own(self, t):
+        nd = self.nd; c = self.c
+        for pid, p in nd.peers.items():
+            locked = p.lock.locked and p.maint.est is not None
+            if locked:
+                est = tuple(float(v) for v in np.asarray(p.maint.est)[:4]); key = p.t_lock
+                if self.ownkey.get(pid) != key or pid not in self.own:
+                    if pid in self.own: self.dropped[self.own[pid].eid[1]] = t
+                    self.lid = (self.lid + 1) & 0xFFFF; sy = float(np.median([m.get('sy', np.nan) for m in p.lock.members])) if p.lock.members else float('nan')
+                    self.own[pid] = Edge(self.me, pid, est, float(p.t_lock), float(p.maint.t_gate), sy, (self.me, self.lid), False, self.epoch, p.epoch)
+                    self.ownkey[pid] = key; self.hb_now = True; self.cnt['own_lock'] += 1
+                    self.log('graph_edge', what='own', peer=pid, lid=self.lid, X=list(est), sy=sy)
+                else:
+                    e = self.own[pid]
+                    if float(p.maint.t_gate) > e.ref + 1e-9: self.cnt['own_refresh'] += 1
+                    e.X = est; e.ref = float(p.maint.t_gate); e.eb = p.epoch
+                if p.link is not None and getattr(p.link, 'confirmed', False) and not self.own[pid].checked: self.own[pid].checked = True; self.cnt['checked_2way'] += 1
+                if t - self.own[pid].ref > c.ttl:          # not refreshed in time: dropped (searched again when its keyframes arrive)
+                    self._drop_own(pid, t, 'expired')
+            elif pid in self.own:
+                e = self.own.pop(pid); self.dropped[e.eid[1]] = t; self.hb_now = True; self.cnt['own_withdrawn'] += 1
+                self.log('graph_drop', peer=pid, lid=e.eid[1], why='withdrawn')
+
+    def _drop_own(self, pid, t, why):
+        e = self.own.pop(pid, None)
+        if e is not None: self.dropped[e.eid[1]] = t; self.black[e.eid] = t
+        self.nd.drop_lock(pid, t, why); self.hb_now = True; self.cnt['drop_' + why] += 1
+        self.log('graph_drop', peer=pid, lid=None if e is None else e.eid[1], why=why)
+
+    # ---------------- heartbeats
+    def on_heartbeat(self, g, t):
+        h = decode_hb(g)
+        if h is None: self.cnt['hb_bad'] += 1; return None
+        x = h['drone']
+        if x == self.me: return None
+        self.cnt['hb_rx'] += 1; old = self.heard.get(x)
+        if old is not None and (old['epoch'] != h['epoch'] or old['session'] != h['session']):
+            self.log('graph_peer_epoch', peer=x, epoch=h['epoch'], session=h['session'])
+        E = {}
+        for e in h['edges']:
+            eid = (x, e['lid'])
+            if eid in self.black: continue
+            chk = e['checked'] or (old is not None and eid in old['edges'] and old['edges'][eid].checked)
+            E[eid] = Edge(x, e['peer'], e['X'], t - e['age_made'], t - e['age_ref'], e['sy'], eid, chk, h['epoch'], e['pep'])
+        for lid in h['dropped']: self.black.setdefault((x, lid), t)
+        self.heard[x] = {'t': t, 'epoch': h['epoch'], 'session': h['session'], 'pos': h['pos'], 'mac': h['mac'], 'edges': E, 'S': h['S'], 'U': h['U']}
+        return h
+
+    def heartbeat(self, t):
+        E = [(p, e.eb if e.eb is not None else 0, e.eid[1], e.X, e.made, e.ref, e.sy, e.checked) for p, e in self.own.items()]
+        S = [x for x in self.S if 0 <= x <= 255]; U = [x for x in self.U if 0 <= x <= 255]
+        self.cnt['hb_tx'] += 1
+        return encode_hb(self.me, self.epoch, self.session, t, self.pos, self.mac, E, [lid for lid in self.dropped], S, U)
+
+    # ---------------- the graph from this drone's view
+    def _epoch_of(self, x):
+        if x == self.me: return self.epoch & 0xFF
+        h = self.heard.get(x); return None if h is None else h['epoch']
+
+    def live_edges(self, t):
+        L = {}; c = self.c
+        cand = list(self.own.values())
+        for x, h in self.heard.items():
+            if t - h['t'] <= c.ttl: cand += list(h['edges'].values())
+        for e in cand:
+            if e.eid in self.black or t - e.ref > c.ttl: continue
+            if e.ea is not None and self._epoch_of(e.a) not in (None, e.ea & 0xFF): continue
+            if e.eb is not None and self._epoch_of(e.b) not in (None, e.eb & 0xFF): continue
+            L[e.eid] = e
+        return L
+
+    def sigma(self, e, t):
+        q = min(max(e.sy / self.c.sy_ref, 0.5), 3.0) if e.sy == e.sy else 1.0
+        return self.c.sigma0 * q + self.c.drift * max(t - e.ref, 0.0)
+
+    def paths(self, t):
+        """{drone: (X: its world into mine, [edges], cost)} for every drone reached, along the configured path."""
+        A = {}
+        for e in self.live_edges(t).values():
+            A.setdefault(e.a, []).append((e.b, e)); A.setdefault(e.b, []).append((e.a, e))
+        mode = self.c.path
+        if mode == 'hops': key = lambda k, e: (k[0] + 1, k[1] + self.sigma(e, t))
+        elif mode == 'conf': key = lambda k, e: (max(k[0], self.sigma(e, t)), k[1] + 1)
+        else: key = lambda k, e: (k[0] + self.sigma(e, t), k[1] + 1)
+        z = (0, 0.0) if mode == 'hops' else (0.0, 0)
+        best = {self.me: z}; prev = {self.me: None}; pq = [(z, self.me)]
+        while pq:
+            k, u = heapq.heappop(pq)
+            if k != best.get(u): continue
+            for v, e in A.get(u, ()):
+                nk = key(k, e)
+                if v not in best or nk < best[v]: best[v] = nk; prev[v] = (u, e); heapq.heappush(pq, (nk, v))
+        out = {}
+        for y in best:
+            if y == self.me: continue
+            path = []; v = y
+            while prev[v] is not None: u, e = prev[v]; path.append((u, v, e)); v = u
+            path.reverse(); X = (0.0, 0.0, 0.0, 0.0)
+            for (u, v, e) in path: X = x_compose(X, e.X_from(v, u))
+            out[y] = (X, [e for (_, _, e) in path], best[y][1] if mode == 'hops' else best[y][0])
+        return out
+
+    def check_loops(self, t):
+        """triangles with an unchecked edge; one failure handled per call (the next call re-checks)."""
+        c = self.c; A = {}
+        for e in self.live_edges(t).values():
+            A.setdefault(e.a, {})[e.b] = e; A.setdefault(e.b, {})[e.a] = e
+        for a in sorted(A):
+            for b in sorted(A[a]):
+                if b <= a: continue
+                for d in sorted(set(A[a]) & set(A[b])):
+                    if d <= b: continue
+                    tri = (A[a][b], A[b][d], A[d][a])
+                    if all(e.checked for e in tri): continue
+                    P = {x: (self.pos if x == self.me else (self.heard[x]['pos'] if x in self.heard else None)) for x in (a, b, d)}
+                    if any(v is None for v in P.values()): continue
+                    Xab = tri[0].X_from(b, a); Xbd = tri[1].X_from(d, b); Xda = tri[2].X_from(a, d)
+                    M = x_compose(x_compose(Xab, Xbd), Xda)
+                    pts = (P[a], x_apply(Xab, P[b]), x_apply(x_compose(Xab, Xbd), P[d]))
+                    res = max(dist3(x_apply(M, q), q) for q in pts); ry = abs(wrap(M[0]))
+                    ids = [list(e.eid) for e in tri]
+                    if res <= c.loop_m and ry <= c.loop_deg:
+                        for e in tri: e.checked = True
+                        self.cnt['loop_ok'] += 1; self.log('graph_loop', ok=True, edges=ids, res_m=round(res, 4), yaw_deg=round(ry, 3))
+                    else:
+                        w = max(tri, key=lambda e: (self.sigma(e, t), e.eid))
+                        self.cnt['loop_fail'] += 1; self.log('graph_loop', ok=False, edges=ids, res_m=round(res, 4), yaw_deg=round(ry, 3), dropped=list(w.eid))
+                        if w.a == self.me: self._drop_own(w.b, t, 'loop')
+                        else: self.black[w.eid] = t
+                        return
+
+    # ---------------- ranking and jobs
+    def ranking(self, t):
+        c = self.c; heard = [x for x, h in self.heard.items() if t - h['t'] <= c.hb_live]
+        if c.rank == 'rssi' and self.rssi is not None:
+            sig = {x: self.rssi.get(self.heard[x]['mac']) for x in heard}
+            with_s = [x for x in heard if sig[x] is not None and (c.thr_dbm is None or sig[x] >= c.thr_dbm)]
+            no_s = sorted([x for x in heard if sig[x] is None], key=lambda x: (abs(x - self.me), x))
+            score = {x: sig[x] for x in with_s}; cand = sorted(with_s, key=lambda x: (-score[x], x)) + no_s
+            for i, x in enumerate(no_s): score[x] = -1e3 - i
+        else:
+            cand = sorted(heard, key=lambda x: (abs(x - self.me), x)); score = {x: -float(i) for i, x in enumerate(cand)}
+        keep = [x for x in self.top if x in cand]
+        for x in cand:
+            if len(keep) >= c.top: break
+            if x not in keep: keep.append(x)
+        while True:                                          # hysteresis: replace the weakest only for a clearly stronger one
+            out = [x for x in cand if x not in keep]
+            if not out or not keep: break
+            o = out[0]; w = min(keep, key=lambda x: (score[x], -x))
+            if score[o] > score[w] + (c.hyst_db if c.rank == 'rssi' else 0.0): keep[keep.index(w)] = o; self.cnt['rank_swap'] += 1
+            else: break
+        self.top = sorted(keep, key=lambda x: (-score[x], x))
+        return self.top, cand, score
+
+    def step(self, t, pos, epoch):
+        """once per receiver pass: own edges, loops, jobs, outputs. Returns (heartbeat datagram or None, wants or None, outputs changed)."""
+        c = self.c; self.pos = tuple(float(v) for v in pos); self.epoch = int(epoch)
+        for lid in [l for l, t0 in self.dropped.items() if t - t0 > c.drop_list_s]: del self.dropped[lid]
+        self.sync_own(t); self.check_loops(t)
+        top, cand, score = self.ranking(t); P = self.paths(t); G = set(P) | {self.me}
+        S = [x for x in top if x not in G][:c.n_search]
+        if len(S) < c.n_search: S += [x for x in cand if x not in G and x not in S][:c.n_search - len(S)]
+        U = [x for x in top if x in G][:c.n_update]
+        if S != self.S or U != self.U:
+            self.log('graph_jobs', search=S, update=U, top=top, graph=sorted(G - {self.me})); self.cnt['jobs_change'] += 1
+        self.S, self.U = S, U
+        wants = {x: 0 for x in self.heard}
+        for x in U: wants[x] = 1
+        for x in S: wants[x] = 4
+        w_out = None
+        if wants != self.wants: self.wants = wants; w_out = wants
+        changed = []
+        out = {}
+        for y, (X, path, cost) in P.items():
+            kind = 'own' if (len(path) == 1 and path[0].a == self.me) else ('adopted' if len(path) == 1 else 'chained')
+            out[y] = {'X': X, 'hops': len(path), 'kind': kind, 'checked': all(e.checked for e in path), 'sigma': float(cost) if c.path != 'hops' else float(sum(self.sigma(e, t) for e in path)),
+                      'edges': [list(e.eid) for e in path]}
+            key = (kind, len(path), out[y]['checked'], tuple(round(v, 3) for v in X))
+            if self.last.get(y) != key: self.last[y] = key; changed.append(y)
+        for y in [y for y in self.last if y not in out]: del self.last[y]; changed.append(y)
+        self.out = out
+        hb = None
+        if (t - self.t_hb >= 1.0 / c.hb_hz) or (self.hb_now and t - self.t_hb >= c.hb_gap):
+            hb = self.heartbeat(t); self.t_hb = t; self.hb_now = False
+        return hb, w_out, changed
+
+    def summary(self, t):
+        sig = {}
+        if self.c.rank == 'rssi' and self.rssi is not None:
+            for x, h in self.heard.items():
+                v = self.rssi.get(h['mac'])
+                if v is not None: sig[str(x)] = round(v, 1)
+        return {'top': self.top, 'search': self.S, 'update': self.U, 'graph': sorted(self.out), 'edges_live': len(self.live_edges(t)),
+                'own_edges': sorted(self.own), 'signal_dbm': sig or None,
+                'peers': {str(y): {k: (round(v, 4) if isinstance(v, float) else v) for k, v in o.items() if k != 'X'} for y, o in self.out.items()},
+                'counts': dict(self.cnt)}

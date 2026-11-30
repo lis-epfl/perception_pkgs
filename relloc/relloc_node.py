@@ -50,7 +50,13 @@ def config():
          'transport': E('RELLOC_TRANSPORT', 'ros2').strip().lower(), 'ros_domain': E('RELLOC_ROS_DOMAIN', '100').strip(), 'ros_depth': E('RELLOC_ROS_DEPTH', '128').strip(),
          'kf_hz': float(E('RELLOC_KF_HZ', '4')), 'pipe': E('RELLOC_PIPELINE', '1') == '1', 'nflight': int(E('RELLOC_NFLIGHT', '3')), 'cproc': E('RELLOC_C_PROC', '1') == '1',
          'rx_sprio': int(E('RELLOC_RX_STREAM_PRIO', '-1')), 'nearest': E('RELLOC_NEAREST_FIRST', '1') == '1', 'near_inl': int(E('RELLOC_NEAREST_MIN_INL', '8')),
-         'sched_block': E('RELLOC_SCHED_BLOCK', '1') == '1', 'tri_pad': int(E('RELLOC_TRI_PAD', '0'))}
+         'sched_block': E('RELLOC_SCHED_BLOCK', '1') == '1', 'tri_pad': int(E('RELLOC_TRI_PAD', '0')),
+         # the shared-lock graph (README "Graph mode"); off by default
+         'graph': E('RELLOC_GRAPH', '0') == '1', 'g_rank': E('RELLOC_GRAPH_RANK', 'auto').strip().lower(), 'g_path': E('RELLOC_GRAPH_PATH', 'sum').strip().lower(),
+         'g_loop_cm': float(E('RELLOC_GRAPH_LOOP_CM', '25')), 'g_loop_deg': float(E('RELLOC_GRAPH_LOOP_DEG', '2')), 'g_hyst_db': float(E('RELLOC_GRAPH_HYST_DB', '3')),
+         'g_thr_dbm': E('RELLOC_GRAPH_THR_DBM', '-80').strip(), 'g_ttl': float(E('RELLOC_GRAPH_TTL_S', '10')), 'g_top': int(E('RELLOC_GRAPH_TOP', '4')),
+         'g_search': int(E('RELLOC_GRAPH_SEARCH', '2')), 'g_update': int(E('RELLOC_GRAPH_UPDATE', '2')), 'hb_hz': float(E('RELLOC_HB_HZ', '10')),
+         'radio_if': E('RELLOC_RADIO_IF', '').strip(), 'local_lo': E('RELLOC_LOCAL_LOCALHOST', '0') == '1'}
     if not c['id'] or not c['id'].isdigit() or not 0 <= int(c['id']) <= 255: raise SystemExit(f'RELLOC_ID must be a drone number 0-255 (hostname gives {_id_default()!r})')
     c['id'] = int(c['id'])
     if c['transport'] not in ('ros2', 'udp'): raise SystemExit(f"RELLOC_TRANSPORT {c['transport']!r}: ros2 or udp")
@@ -64,6 +70,16 @@ def config():
     if c['early_s'] < 0 or c['hold'] < 0: raise SystemExit('RELLOC_PARMIN_EARLY_S and RELLOC_TAKEOFF_HOLD_S: seconds, >= 0')
     if not c['flight_dir']: raise SystemExit('RELLOC_FLIGHT_DIR: the flight folder of this drone (deploy_vio.py output) is required')
     if not 0.5 <= c['kf_hz'] <= 10: raise SystemExit(f"RELLOC_KF_HZ {c['kf_hz']}: keyframes per second, 0.5-10")
+    if c['graph']:
+        if c['transport'] != 'ros2': raise SystemExit('RELLOC_GRAPH=1 needs RELLOC_TRANSPORT=ros2 (a keyframe subscription is the request)')
+        if c['g_rank'] not in ('auto', 'id', 'rssi'): raise SystemExit(f"RELLOC_GRAPH_RANK {c['g_rank']!r}: auto, id or rssi")
+        if c['g_path'] not in ('sum', 'hops', 'conf'): raise SystemExit(f"RELLOC_GRAPH_PATH {c['g_path']!r}: sum, hops or conf")
+        if not (0 < c['g_loop_cm'] <= 200 and 0 < c['g_loop_deg'] <= 30 and c['g_hyst_db'] >= 0 and c['g_ttl'] > 0 and 1 <= c['hb_hz'] <= 50):
+            raise SystemExit('RELLOC_GRAPH_LOOP_CM / _LOOP_DEG / _HYST_DB / _TTL_S / RELLOC_HB_HZ out of range')
+        if c['g_top'] < 1 or c['g_search'] < 0 or c['g_update'] < 0: raise SystemExit('RELLOC_GRAPH_TOP >= 1, RELLOC_GRAPH_SEARCH / _UPDATE >= 0')
+    c['g_thr_dbm'] = None if c['g_thr_dbm'] in ('', 'none') else float(c['g_thr_dbm'])
+    if c['local_lo'] and (c['transport'] != 'ros2' or c['ros_domain'] is None):
+        raise SystemExit('RELLOC_LOCAL_LOCALHOST=1 needs RELLOC_TRANSPORT=ros2 with its own RELLOC_ROS_DOMAIN')
     if not 1 <= c['nflight'] <= 8: raise SystemExit(f"RELLOC_NFLIGHT {c['nflight']}: requests in flight in the pipelined receiver, 1-8")
     if c['rx_sprio'] > 0: raise SystemExit(f"RELLOC_RX_STREAM_PRIO {c['rx_sprio']}: a CUDA stream priority, 0 (lowest) or negative (higher)")
     return c
@@ -147,9 +163,14 @@ def main():
     cwd = os.getcwd()
     import orin_dump as RX, packet_codec as PC, node15                                        # orin_dump changes to its own directory
     os.chdir(cwd)
-    from live import sender as SND, receiver as RCV, six as SIX
+    from live import sender as SND, receiver as RCV, six as SIX, graph as GRM
     from modules.xfeat import XFeat
 
+    if C['graph']:
+        summary['graph'] = {'rank': C['g_rank'], 'path': C['g_path'], 'loop_cm': C['g_loop_cm'], 'loop_deg': C['g_loop_deg'], 'hyst_db': C['g_hyst_db'],
+                            'thr_dbm': C['g_thr_dbm'], 'ttl_s': C['g_ttl'], 'top': C['g_top'], 'search': C['g_search'], 'update': C['g_update'], 'hb_hz': C['hb_hz'],
+                            'radio_if': C['radio_if'] or 'auto (the ad-hoc interface, if any)'}
+    if C['local_lo']: os.environ['ROS_LOCALHOST_ONLY'] = '1'   # the node's own context stays on the drone; the radio context is made with 0
     rclpy.init(args=[a for a in sys.argv if a != '--check'])
     ros = rclpy.create_node(C['name'] or f'relloc_{C["id"]}', parameter_overrides=[Parameter('use_sim_time', Parameter.Type.BOOL, C['sim_time'])])
     def now():
@@ -213,7 +234,7 @@ def main():
         if e['A'] is None:
             e['A'] = node15.peer_side(codec.decode_v3(e['dg'], reconstruct=False), own_pc, codec)
         return (e['t'], e['pose'], e['A'], e['health'])
-    nd = RCV.LiveNode(codec, RX.solve, own, [], win=0.25, rule=None, clock_free=True, own_id=C['id'], rig=CAL.RIG, own_fx=cal.fx, pair_protocol=True, six_primary=C['six'],
+    nd = RCV.LiveNode(codec, RX.solve, own, [], win=0.25, rule=None, clock_free=True, own_id=C['id'], rig=CAL.RIG, own_fx=cal.fx, pair_protocol=True, maint_free=C['graph'], six_primary=C['six'],
                       nearest_first=C['nearest'], near_min_inl=C['near_inl'])
     SQ = RCV.LiveQueue(nd)
     PIPE = None
@@ -225,7 +246,7 @@ def main():
         PIPE = LP.LivePipe(prio=C['rx_sprio'], cproc=C['cproc'], check=chk)
         log('pipeline', in_flight=C['nflight'], stream_priority=PIPE.prio, c_worker=None if PIPE.cw is None else PIPE.cw.hello, sched_block=SB)
     if C['transport'] == 'udp': tx = TR.Udp(C['port'], dest, now)
-    else: tx = TR.Ros2(C['id'], now, domain=C['ros_domain'], peers=peers_ok, depth=C['ros_depth'])
+    else: tx = TR.Ros2(C['id'], now, domain=C['ros_domain'], peers=peers_ok, depth=C['ros_depth'], graph=C['graph'], local_lo=C['local_lo'])
     log('transport', transport=C['transport'], rx_thread=tx.th.native_id, **(link if C['transport'] == 'udp' else {'ros2': tx.describe()}))   # rx_thread: Linux thread id (top -H)
 
     # ---- ROS inputs
@@ -297,15 +318,29 @@ def main():
         key = (s['status'], None if s['e4'] is None else tuple(s['e4']), None if s['e6'] is None else tuple(s['e6']), None if s['adopted'] is None else tuple(s['adopted']))
         if LAST.get(pid) == key: return s
         LAST[pid] = key
-        if s['e4'] is not None: P['transform_4dof'].publish(tf_msg(pid, Rz(s['e4'][0]), s['e4'][1:4], t))
-        if s['e6'] is not None: P['transform_6dof'].publish(tf_msg(pid, s['e6'][:9].reshape(3, 3), s['e6'][9:12], t))
-        prim = (s['e6'][:9].reshape(3, 3), s['e6'][9:12]) if (C['six'] and s['e6'] is not None) else ((Rz(s['e4'][0]), s['e4'][1:4]) if s['e4'] is not None else None)
-        if prim is not None: P['transform'].publish(tf_msg(pid, *prim, t))
+        if GR is None:   # graph mode: publish_graph() publishes every transform (own lock, adopted or chained)
+            if s['e4'] is not None: P['transform_4dof'].publish(tf_msg(pid, Rz(s['e4'][0]), s['e4'][1:4], t))
+            if s['e6'] is not None: P['transform_6dof'].publish(tf_msg(pid, s['e6'][:9].reshape(3, 3), s['e6'][9:12], t))
+            prim = (s['e6'][:9].reshape(3, 3), s['e6'][9:12]) if (C['six'] and s['e6'] is not None) else ((Rz(s['e4'][0]), s['e4'][1:4]) if s['e4'] is not None else None)
+            if prim is not None: P['transform'].publish(tf_msg(pid, *prim, t))
         log('output', peer=pid, status=s['status'], confirmed=s['confirmed'], source=s['source'], e4=s['e4'], e6=s['e6'], adopted=s['adopted'], degraded=s['degraded'],
             tilt6_deg=None if s['e6'] is None else SIX.tilt_deg(s['e6']), n_lock=s['n_lock'], n_withdraw=s['n_withdraw'], n_shadow_withdraw=s['n_shadow_withdraw'])
         return s
     HDR = {}
+    def publish_graph(y, t):
+        """graph mode: the transform of drone y's VIO world into this one, along the graph's path (own lock, adopted or chained)."""
+        o = GR.out.get(y); P = pub_for(y)
+        if o is None: log('output_graph', peer=y, route=None); return
+        X = o['X']; R4 = Rz(X[0]); t4 = np.array(X[1:4]); prim = (R4, t4)
+        P['transform_4dof'].publish(tf_msg(y, R4, t4, t))
+        s = nd.state(y) if (o['kind'] == 'own' and y in nd.peers) else None
+        if s is not None and s['e6'] is not None:
+            P['transform_6dof'].publish(tf_msg(y, s['e6'][:9].reshape(3, 3), s['e6'][9:12], t))
+            if C['six']: prim = (s['e6'][:9].reshape(3, 3), s['e6'][9:12])
+        P['transform'].publish(tf_msg(y, *prim, t))
+        log('output_graph', peer=y, route=o['kind'], hops=o['hops'], checked=o['checked'], sigma=o['sigma'], X=list(X), edges=o['edges'])
     def publish_position(pid, h):
+        if GR is not None: return   # graph mode: positions from the heartbeats (10 Hz), on_hb()
         s = nd.state(pid)
         if not s['locked']: return
         p = np.array([h['x'], h['y'], h['z']])
@@ -368,7 +403,7 @@ def main():
                 log('floor', k=k, t_kf=tq, deg=info['floor_deg'], prev=air['floor']); print(f"[relloc] parallax floor {info['floor_deg']:g} deg from keyframe {k}", flush=True); air['floor'] = info['floor_deg']
             pose6 = (float(rp[0]), float(rp[1]), yaw, *pb)
             if sending:
-                tx.send(dg); st['kf_sent'] += 1; LAT.append(now() - tq)
+                (tx.send_kf(dg, k % 4 == 0) if GR is not None else tx.send(dg)); st['kf_sent'] += 1; LAT.append(now() - tq)
                 OQ.append({'t': tq, 'dg': dg, 'pose': pose6, 'health': info['hl'] / 255.0, 'epoch': ep, 'k': k})
             else: st['kf_warm'] += 1; st['kf_ground' if air['t_off'] is None else 'kf_hold'] += 1   # processed, not sent: before the latch / in the hold
             log('own_kf', k=k, t_img=t_img, t_kf=tq, epoch=ep, age=age, pose=pose6, sent=sending, n_dg=len(dg), bytes=sum(len(g) for g in dg), wait_ms=1e3 * (t1 - t0), proc_ms=1e3 * (t2 - t1),
@@ -377,7 +412,27 @@ def main():
     # ---- receiver thread
     SESSION = random.SystemRandom().getrandbits(32); CAL_DG = cal.encode(C['id'], SESSION); PEER_CAL = {}; PEER_SES = {}; solve_ms = collections.deque(maxlen=200)
     RXP = collections.defaultdict(collections.Counter)   # per peer: datagrams received, by kind (census rx_peer, with node15's late / dup / stale / bad)
+    GR = None; OWNPOS = [(0.0, 0.0, 0.0)]; GSUM = [None]   # GSUM: the graph's summary, made in the receiver thread for the census
+    if C['graph']:
+        rssi = None
+        if C['g_rank'] in ('auto', 'rssi'):
+            ifn = C['radio_if'] or GRM.Rssi.detect()
+            if ifn: rssi = GRM.Rssi(ifn)
+            elif C['g_rank'] == 'rssi': print('[relloc] WARNING: RELLOC_GRAPH_RANK=rssi but no ad-hoc (IBSS) interface: drones ranked by number', flush=True)
+        GR = GRM.Graph(C['id'], nd, GRM.Cfg(rank='rssi' if rssi is not None else 'id', path=C['g_path'], loop_m=C['g_loop_cm'] / 100.0, loop_deg=C['g_loop_deg'],
+                                            hyst_db=C['g_hyst_db'], thr_dbm=C['g_thr_dbm'], ttl=C['g_ttl'], top=C['g_top'], n_search=C['g_search'],
+                                            n_update=C['g_update'], hb_hz=C['hb_hz']), log, SESSION, rssi)
+        log('graph', rank='rssi (' + rssi.ifname + ')' if rssi is not None else 'drone number', mac=rssi.mac.hex() if rssi is not None else None)
+        print(f"[relloc] graph mode: drones ranked by {'signal on ' + rssi.ifname if rssi is not None else 'drone number'}, path {C['g_path']}, loop {C['g_loop_cm']:g} cm / {C['g_loop_deg']:g} deg, heartbeat {C['hb_hz']:g} Hz", flush=True)
+    def on_hb(g, t):
+        h = GR.on_heartbeat(g, t)
+        if h is None: return
+        y = h['drone']; RXP[y]['hb'] += 1; o = GR.out.get(y)
+        if o is not None:   # the drone's position (its last keyframe, in its own VIO world) mapped by the graph's transform
+            q = GRM.x_apply(o['X'], h['pos']); m = PointStamped(); m.header.stamp.sec = int(math.floor(t)); m.header.stamp.nanosec = int((t - math.floor(t)) * 1e9)
+            m.header.frame_id = 'global'; m.point.x, m.point.y, m.point.z = (float(v) for v in q); pub_for(y)['position'].publish(m)
     def handle(g, t, addr):
+        if GR is not None and GRM.is_hb(g): on_hb(g, t); return
         if CAL.Calib.is_calib(g):
             r = CAL.Calib.decode(g)
             if r is None: st['rx_bad_calib'] += 1; return
@@ -463,7 +518,7 @@ def main():
             while not tx.q.empty() and n < 2000:
                 g, ta, addr = tx.q.get_nowait(); handle(g, ta, addr); n += 1
             while OQ:
-                e = OQ.popleft()
+                e = OQ.popleft(); OWNPOS[0] = tuple(float(v) for v in e['pose'][3:6])
                 if e['epoch'] != nd.own_epoch: st['own_kf_old_epoch'] += 1; continue
                 e['A'] = None
                 i, jobs = nd.add_own_keyframe(e['t'], t)
@@ -491,6 +546,11 @@ def main():
                         while it is not None and t - it[0] > C['max_queue_s']: st['solve_stale'] += 1; it = SQ.pop_r()
                         if it is None: break
                         submit(it, t); busy = True
+            if GR is not None and (t - T.get('graph', -1e9) >= 0.05 or GR.hb_now):
+                T['graph'] = t; hb, wants, changed = GR.step(t, OWNPOS[0], nd.own_epoch)
+                if hb is not None: tx.send([hb])
+                if wants is not None: tx.set_wants(wants)
+                for y in changed: publish_graph(y, t)
             if t - T['est'] >= 0.2:
                 m = nd.estimate_messages(t); tx.send(m); T['est'] = t
                 for pid in list(nd.peers): publish(pid, t)
@@ -499,7 +559,9 @@ def main():
                 for pid in list(nd.peers):
                     s = nd.state(pid); out[str(pid)] = {k: (v.tolist() if isinstance(v, np.ndarray) else v) for k, v in s.items() if k not in ('e6',)}
                     if s['e6'] is not None: out[str(pid)]['tilt6_deg'] = SIX.tilt_deg(s['e6'])
-                pub_status.publish(String(data=json.dumps({'drone': C['id'], 't': t, 'primary': '6dof' if C['six'] else '4dof', 'peers': out})))
+                msg = {'drone': C['id'], 't': t, 'primary': '6dof' if C['six'] else '4dof', 'peers': out}
+                if GR is not None: msg['graph'] = GSUM[0] = GR.summary(t)
+                pub_status.publish(String(data=json.dumps(msg, default=float)))
             return busy
     def nd_z(s):
         import rule15
@@ -528,7 +590,9 @@ def main():
                    'pipeline': ({'in_flight': PIPE.in_flight(), 'submitted': PIPE.n_sub, 'done': PIPE.n_done, 'drops': dict(NS), 'c_worker_alive': PIPE.cw.alive() if PIPE.cw is not None else None,
                                  **({'checked': PIPE.n_check, 'differ': PIPE.n_diff} if PIPE.check else {})}
                                 if PIPE is not None else None)}
-            print('[relloc] census ' + json.dumps(msg), flush=True); log('census', **msg)
+            gs = GSUM[0]
+            if gs is not None: msg['graph'] = {k: gs[k] for k in ('top', 'search', 'update', 'graph', 'edges_live', 'own_edges', 'signal_dbm', 'counts')}
+            print('[relloc] census ' + json.dumps(msg, default=float), flush=True); log('census', **msg)
     ths = [threading.Thread(target=f, name=n, daemon=True) for f, n in ((sender_loop, 'relloc-sender'), (receiver_loop, 'relloc-receiver'), (census, 'relloc-census'))]
     for th in ths: th.start()
     def _stop(*_):
@@ -546,6 +610,7 @@ def main():
         except Exception: pass
     try: lc = link_counts()
     except Exception: lc = {}
+    if GR is not None and GR.rssi is not None: GR.rssi.close()
     tx.close()
     try: log('stop', **dict(st), link=lc)
     except Exception: pass
