@@ -19,7 +19,10 @@ drones' heartbeats (their edges), and, on an ad-hoc network, the signal of each 
               maintenance run on whatever arrives: an update of a member without an own lock is a 1-Hz search that may lock it).
   loops       checked after use: every triangle of live edges with an unchecked edge; residual at the three drones' positions
               <= loop tolerance and <= 2 deg: its edges are checked; else the weakest edge (largest sigma) is dropped (an own one with
-              node15.drop_lock, another drone's blacklisted here). Two-way agreement (pair protocol 'confirmed') also checks an edge.
+              node15.drop_lock, another drone's blacklisted here).
+  two-way     my lock of B and B's own lock of me (from B's heartbeat) are compared at every change of either: within 20 cm / 2 deg
+              at B's position (the pair protocol's test, rule15.est_agree) both edges are checked; a disagreement changes nothing. Graph
+              mode runs node15 without the pair protocol: no estimate messages, the heartbeats carry the locks.
   paths       the transform to every drone in the graph, composed along: 'sum' least summed sigma (default), 'hops' fewest edges,
               'conf' the path whose worst edge is best.
   sigma       sigma = 3 cm x clip(lock's median yaw sigma / 0.05, 0.5, 3) + 0.25 cm per second since the last refresh (assumed model).
@@ -57,6 +60,7 @@ class Cfg:
         self.rank = 'id'; self.path = 'sum'; self.loop_m = 0.25; self.loop_deg = 2.0; self.hyst_db = 3.0; self.thr_dbm = -80.0
         self.ttl = 10.0; self.top = 4; self.n_search = 2; self.n_update = 2; self.hb_hz = 10.0; self.hb_gap = 0.05; self.hb_live = 1.0
         self.sigma0 = 0.03; self.drift = 0.0025; self.sy_ref = 0.05; self.drop_list_s = 2.0; self.tau_sig = 1.0; self.radio_if = ''
+        self.pair_m = 0.20; self.pair_deg = 2.0
         for k, v in kw.items():
             if not hasattr(self, k): raise AttributeError(k)
             setattr(self, k, v)
@@ -154,7 +158,7 @@ class Graph:
         self.mac = rssi.mac if rssi is not None else b'\0' * 6
         self.heard = {}; self.top = []; self.S = []; self.U = []; self.own = {}; self.ownkey = {}; self.lid = 0
         self.black = {}; self.dropped = {}; self.pos = (0.0, 0.0, 0.0); self.epoch = 0; self.out = {}; self.wants = None
-        self.t_hb = -INF; self.hb_now = False; self.cnt = collections.Counter(); self.last = {}
+        self.t_hb = -INF; self.hb_now = False; self.cnt = collections.Counter(); self.last = {}; self.pmemo = {}
 
     # ---------------- own edges: a mirror of node15's locks
     def sync_own(self, t):
@@ -173,7 +177,6 @@ class Graph:
                     e = self.own[pid]
                     if float(p.maint.t_gate) > e.ref + 1e-9: self.cnt['own_refresh'] += 1
                     e.X = est; e.ref = float(p.maint.t_gate); e.eb = p.epoch
-                if p.link is not None and getattr(p.link, 'confirmed', False) and not self.own[pid].checked: self.own[pid].checked = True; self.cnt['checked_2way'] += 1
                 if t - self.own[pid].ref > c.ttl:          # not refreshed in time: dropped (searched again when its keyframes arrive)
                     self._drop_own(pid, t, 'expired')
             elif pid in self.own:
@@ -185,6 +188,22 @@ class Graph:
         if e is not None: self.dropped[e.eid[1]] = t; self.black[e.eid] = t
         self.nd.drop_lock(pid, t, why); self.hb_now = True; self.cnt['drop_' + why] += 1
         self.log('graph_drop', peer=pid, lid=None if e is None else e.eid[1], why=why)
+
+    def check_pairs(self, t):
+        """two-way check from the heartbeats: my live lock of B against B's live lock of me, once per change of either estimate."""
+        c = self.c; L = self.live_edges(t)
+        for pid, e in self.own.items():
+            if e.checked or e.eid not in L or pid not in self.heard: continue
+            f = max((g for g in L.values() if g.a == pid and g.b == self.me), key=lambda g: g.made, default=None)
+            if f is None: continue
+            key = (e.eid, e.X, f.eid, f.X)
+            if self.pmemo.get(pid) == key: continue
+            self.pmemo[pid] = key; p = self.heard[pid]['pos']
+            res = dist3(x_apply(e.X, p), x_apply(x_inverse(f.X), p)); ry = abs(wrap(e.X[0] + f.X[0]))
+            ok = res <= c.pair_m and ry <= c.pair_deg
+            if ok: e.checked = True; f.checked = True; self.cnt['checked_2way'] += 1
+            else: self.cnt['pair_disagree'] += 1
+            self.log('graph_pair', ok=ok, peer=pid, edges=[list(e.eid), list(f.eid)], res_m=round(res, 4), yaw_deg=round(ry, 3))
 
     # ---------------- heartbeats
     def on_heartbeat(self, g, t):
@@ -316,7 +335,7 @@ class Graph:
         """once per receiver pass: own edges, loops, jobs, outputs. Returns (heartbeat datagram or None, wants or None, outputs changed)."""
         c = self.c; self.pos = tuple(float(v) for v in pos); self.epoch = int(epoch)
         for lid in [l for l, t0 in self.dropped.items() if t - t0 > c.drop_list_s]: del self.dropped[lid]
-        self.sync_own(t); self.check_loops(t)
+        self.sync_own(t); self.check_pairs(t); self.check_loops(t)
         top, cand, score = self.ranking(t); P = self.paths(t); G = set(P) | {self.me}
         S = [x for x in top if x not in G][:c.n_search]
         if len(S) < c.n_search: S += [x for x in cand if x not in G and x not in S][:c.n_search - len(S)]

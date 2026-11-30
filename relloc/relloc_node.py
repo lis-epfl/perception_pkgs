@@ -22,6 +22,9 @@ Outputs (prefix RELLOC_TOPIC, default relloc):
   <prefix>/status                    std_msgs/String, JSON, 1 Hz: per peer status (searching / provisional / confirmed / adopted), counts
   Transforms are published only while the own lock holds (status provisional or confirmed); 'confirmed' = the peer's own independent
   estimate agrees (20 cm / 2 deg). A consumer should act on confirmed only (DEPLOY_CONFIG of relloc2).
+  Graph mode (RELLOC_GRAPH=1, README "Graph mode"): transforms for every drone in the graph (own lock, adopted, chained); no pair
+  protocol, so the per-peer status stays provisional: the status JSON's graph.peers.<k>.checked (every edge on the path checked by
+  two-way agreement through the heartbeats or by a passed triangle) takes the place of confirmed.
   RELLOC_LOG_DIR/relloc_<id>_<time>.jsonl: every own keyframe, received header, solve, lock, withdraw and output change (for grading).
 Settings: environment variables, see config/relloc.env and README.md. `python3 relloc_node.py --check` prints them and exits."""
 import os, sys, json, time, threading, collections, signal, math, random
@@ -234,7 +237,7 @@ def main():
         if e['A'] is None:
             e['A'] = node15.peer_side(codec.decode_v3(e['dg'], reconstruct=False), own_pc, codec)
         return (e['t'], e['pose'], e['A'], e['health'])
-    nd = RCV.LiveNode(codec, RX.solve, own, [], win=0.25, rule=None, clock_free=True, own_id=C['id'], rig=CAL.RIG, own_fx=cal.fx, pair_protocol=True, maint_free=C['graph'], six_primary=C['six'],
+    nd = RCV.LiveNode(codec, RX.solve, own, [], win=0.25, rule=None, clock_free=True, own_id=C['id'], rig=CAL.RIG, own_fx=cal.fx, pair_protocol=not C['graph'], maint_free=C['graph'], six_primary=C['six'],
                       nearest_first=C['nearest'], near_min_inl=C['near_inl'])
     SQ = RCV.LiveQueue(nd)
     PIPE = None
@@ -552,7 +555,9 @@ def main():
                 if wants is not None: tx.set_wants(wants)
                 for y in changed: publish_graph(y, t)
             if t - T['est'] >= 0.2:
-                m = nd.estimate_messages(t); tx.send(m); T['est'] = t
+                m = nd.estimate_messages(t)   # graph mode: none (no pair protocol; the heartbeats carry the locks)
+                if m: tx.send(m)
+                T['est'] = t
                 for pid in list(nd.peers): publish(pid, t)
             if t - T['stat'] >= 1.0:
                 T['stat'] = t; out = {}

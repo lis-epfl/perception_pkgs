@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Graph mode (live/graph.py) on a fake node: transforms, heartbeat codec, own edges (lock, refresh, withdraw, expiry), adopted and chained
-transforms, the three path rules, loop checks (pass / fail and which edge goes), ranking (number, signal with threshold and hysteresis),
-the 2 + 2 jobs and the subscriptions they ask for, VIO epochs. CPU only, no ROS.  usage: python3 test/test_graph.py"""
+transforms, the three path rules, loop checks (pass / fail and which edge goes), the two-way check from the heartbeats (no pair-protocol
+messages in graph mode), ranking (number, signal with threshold and hysteresis), the 2 + 2 jobs and the subscriptions they ask for, VIO
+epochs. CPU only, no ROS.  usage: python3 test/test_graph.py"""
 import os, sys, math, random
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
 import numpy as np
@@ -112,6 +113,30 @@ def main():
     g.heard[1] = {'t': 0.0, 'epoch': 1, 'session': 1001, 'pos': P[1], 'mac': b'\0' * 6, 'edges': {}, 'S': [], 'U': []}
     g.step(0.1, P[0], 0)
     check('edge to a drone whose VIO epoch changed: not used', 1 not in g.out, g.out.get(1))
+
+    # two-way check from the heartbeats: A's lock of B against B's own lock of A (graph mode sends no pair-protocol messages)
+    def hrd(o): return {'t': 0.0, 'epoch': 0, 'session': 1000 + o, 'pos': P[o], 'mac': b'\0' * 6, 'edges': {}, 'S': [], 'U': []}
+    def pair(dx, dyaw):
+        nA, nB = FakeNode(), FakeNode(); gA, lA = mkgraph(0, nA); gB, _ = mkgraph(1, nB); gA.heard[1] = hrd(1); gB.heard[0] = hrd(0)
+        nA.lock(1, true_X(W, 0, 1), 2.0); gA.step(2.0, P[0], 0)
+        Y = true_X(W, 1, 0); nB.lock(0, (Y[0] + dyaw, Y[1] + dx, Y[2], Y[3]), 2.1); gB.step(2.1, P[1], 0)
+        gA.on_heartbeat(hb_from(gB, 2.1, P[1]), 2.11); gA.step(2.11, P[0], 0)
+        return nA, nB, gA, lA, gB
+    nA, nB, gA, lA, gB = pair(0.05, 0.3)
+    hb = G.decode_hb(gA.heartbeat(2.2))
+    check('two-way: B\'s lock of A agrees (5 cm, 0.3 deg) -> both edges checked, in the heartbeat too',
+          gA.own[1].checked and gA.out[1]['checked'] and gA.cnt['checked_2way'] == 1 and hb['edges'][0]['checked']
+          and [d['ok'] for k, d in lA if k == 'graph_pair'] == [True], ([d for k, d in lA if k == 'graph_pair'], gA.cnt))
+    nA, nB, gA, lA, gB = pair(0.40, 0.0)
+    check('two-way: 40 cm apart -> not checked, nothing dropped', not gA.own[1].checked and nA.drops == [] and gA.cnt['pair_disagree'] == 1
+          and 1 in gA.out, (gA.cnt, nA.drops))
+    gA.on_heartbeat(hb_from(gB, 2.3, P[1]), 2.31); gA.step(2.31, P[0], 0)
+    n1 = len([1 for k, d in lA if k == 'graph_pair'])
+    nB.refresh(0, true_X(W, 1, 0), 3.0); gB.step(3.0, P[1], 0); gA.on_heartbeat(hb_from(gB, 3.0, P[1]), 3.01); gA.step(3.01, P[0], 0)
+    check('two-way: checked again only when an estimate changes (B refreshed to agree -> checked)',
+          n1 == 1 and len([1 for k, d in lA if k == 'graph_pair']) == 2 and gA.own[1].checked, (n1, [d for k, d in lA if k == 'graph_pair']))
+    nA, nB, gA, lA, gB = pair(0.0, 2.5)
+    check('two-way: 2.5 deg of yaw apart -> not checked', not gA.own[1].checked and gA.cnt['pair_disagree'] == 1, gA.cnt)
 
     # ranking and jobs: 8 other drones, by number; A = 4
     n = FakeNode(); g, logs = mkgraph(4, n)

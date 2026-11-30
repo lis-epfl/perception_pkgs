@@ -145,7 +145,7 @@ Per peer `<id>`, under `relloc/peer<id>/`, while the own lock holds:
 
 Status: `searching`; `provisional` (own lock); `confirmed` (the peer's own, independent estimate agrees within 20 cm / 2 deg); `adopted`
 (the peer locked first and its estimate is shown inverted, in the status only). relloc2's rule for consumers: act on `confirmed`, display
-or seed from `provisional`. The transforms are published when they change (one maintenance solve per second). `position` lags the peer
+or seed from `provisional`. Graph mode has no pair protocol: there `checked` in the status `graph` takes the place of `confirmed`. The transforms are published when they change (one maintenance solve per second). `position` lags the peer
 by the packet's age (about 0.1-0.3 s); a consumer that needs the peer's current position needs its pose stream (relloc2: a 10-Hz pose +
 velocity stream, or a velocity in the packet header; not part of this package).
 
@@ -245,8 +245,8 @@ Off by default: with `RELLOC_GRAPH=0` the node behaves as before (every drone su
 every peer). With `RELLOC_GRAPH=1` (and `RELLOC_TRANSPORT=ros2`) each drone runs the shared-lock graph decided on 17-18 Nov 2026 (relloc2
 explain 8.11), with best-guess settings: the strategy study that was to choose them was paused (30 Nov).
 
-- **Topics** (in `RELLOC_ROS_DOMAIN`): `/relloc/ctl/d<id>` carries the calibration, the heartbeat and the pair-protocol estimates, and every
-  drone subscribes to every other drone's. `/relloc/kf4/d<id>` carries every keyframe, `/relloc/kf1/d<id>` every 4th (about 1 per second).
+- **Topics** (in `RELLOC_ROS_DOMAIN`): `/relloc/ctl/d<id>` carries the calibration (once per second) and the heartbeat, and every drone
+  subscribes to every other drone's (no pair-protocol messages in graph mode: see Two-way check). `/relloc/kf4/d<id>` carries every keyframe, `/relloc/kf1/d<id>` every 4th (about 1 per second).
   A drone subscribes to another drone's 4-Hz topic while searching it, to its 1-Hz topic while updating it, and to neither otherwise: the
   subscription is the request, so keyframes go only to the drones that asked. A switch keeps the old subscription until the new one
   delivers (at most 1.5 s). Two drones on the ad-hoc link (30 Nov, rt_match test): a new subscription delivered after 8-12 ms (median),
@@ -266,23 +266,26 @@ explain 8.11), with best-guess settings: the strategy study that was to choose t
   peer keyframe at least 0.75 s after the previous one (a 1-Hz stream arrives at any phase; node15 `maint_free`).
 - **Loops** are checked after use: every triangle of live edges with an unchecked edge, residual at the three drones' positions
   <= `RELLOC_GRAPH_LOOP_CM` (25) and <= `RELLOC_GRAPH_LOOP_DEG` (2): its edges are checked; otherwise the weakest edge (largest sigma) is
-  dropped (an own lock with node15 `drop_lock`, another drone's ignored from then on). Two-way agreement (pair protocol `confirmed`) also
-  checks an edge.
+  dropped (an own lock with node15 `drop_lock`, another drone's ignored from then on).
+- **Two-way check** without messages: graph mode runs node15 without the pair protocol (no 60-B estimate messages; the per-peer status
+  stays `provisional`). Each drone compares its lock of B with B's own lock of it, read from B's heartbeat, at every change of either:
+  within 20 cm / 2 deg at B's position (the pair protocol's test, `rule15.est_agree`) both edges are checked; a disagreement changes
+  nothing. `checked` in the status `graph` (every edge on the path checked, by this or by a triangle) takes the place of `confirmed`.
 - **Paths**: the transform to every drone in the graph is composed along the least summed sigma (`RELLOC_GRAPH_PATH=sum`; `hops` = fewest
   edges, `conf` = the best worst edge), sigma = 3 cm x clip(the lock's median yaw sigma / 0.05, 0.5, 3) + 0.25 cm per second since its last
   refresh (an assumed model; drones drift about 3 cm in 12 s).
 - **Outputs**: `<prefix>/peer<k>/transform` and `transform_4dof` for every drone in the graph (own lock, adopted = another drone's lock
   inverted, or chained), `transform_6dof` for own locks, `position` at 10 Hz from the heartbeats. The status JSON adds `graph` (top 4,
   searches, updates, live edges, per drone kind / hops / checked / sigma, counters, signal per drone on ad-hoc); the log adds `graph_edge`,
-  `graph_drop`, `graph_loop`, `graph_jobs`, `output_graph`; the census `graph`.
+  `graph_drop`, `graph_loop`, `graph_pair`, `graph_jobs`, `output_graph`; the census `graph`.
 - **Why these settings**: path `sum`: one lock beats a chain of two (2.4 vs 4.1 cm in the graph study) and it weighs freshness; loop
   25 cm / 2 deg: correct drone triangles reach 10.9 cm / 0.57 deg at p99 (graph study Table 3), the margin covers 10 s of unrefreshed drift,
   and the gross wrong locks (0.7-1.9 m look-alikes) are far above; hysteresis 3 dB: heading alone moves the signal 3-6 dB (18 Nov bench);
   threshold -80 dBm: the bench links at 2-6 m were -62 to -73 dBm.
 - `RELLOC_LOCAL_LOCALHOST=1` (with its own `RELLOC_ROS_DOMAIN`): the node's own ROS 2 context is localhost-only, its radio context is not, so
   only relloc's radio part announces itself on the radio. Not tested with the flight stack.
-- Tests (30 Nov): `test/test_graph.py` (23 checks: transforms, heartbeat, own edges, adoption, chains, the three path rules, loops,
-  expiry, epochs, ranking, hysteresis, jobs); the transport with real ROS 2 on one computer (discovery, requests, the 4 -> 1 Hz switch without
+- Tests (30 Nov): `test/test_graph.py` (27 checks: transforms, heartbeat, own edges, adoption, chains, the three path rules, loops,
+  the two-way check, expiry, epochs, ranking, hysteresis, jobs); the transport with real ROS 2 on one computer (discovery, requests, the 4 -> 1 Hz switch without
   a gap, 1 Hz = every 4th keyframe). Orin NX (612 MHz, both DLA cores, MPS), live nodes on recorded flights in graph mode
   (relloc2 review24/orinfinal raw/og2):
   - two drones (s3 nxt3 + nxt6): heartbeats ~970 each way, none lost; each searched the other at 4 Hz, locked it (+1.75 / +2.07 s after
@@ -295,6 +298,10 @@ explain 8.11), with best-guess settings: the strategy study that was to choose t
     10 s and the others searched it again.
   - the same with one search at a time (RELLOC_GRAPH_SEARCH=1): each drone learned the third one through a chain of two locks
     (+2.1 to +2.4 s) and then locked it directly through its 1-Hz update (+3.0 to +3.7 s).
+  - without the pair protocol (raw/og3, the same two plays): no estimate message sent or received; every two-way check from the
+    heartbeats passed within 0.1 s of the pair's second lock (1.6-7.5 cm, 0.06-0.32 deg; no disagreement). Two drones: locks 1.51 /
+    1.58 s after the first packet, 4.2 / 7.2 cm (p50 / p90) both ways, no wrong lock or solve, no withdrawal. Three drones: every drone
+    knew both others within 2.2 s of take-off; the triangle checks passed.
 
 ## The 6-DoF output
 
