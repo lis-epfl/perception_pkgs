@@ -1,5 +1,8 @@
 # perception_pkgs
 
+This is the code for the paper **"Visual Inertial Self-Calibration of Drones at Scale"** by Charbel Toumieh and
+Dario Floreano, EPFL.
+
 Two packages that share **one** estimator.
 
 ```
