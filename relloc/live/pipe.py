@@ -74,6 +74,21 @@ def solve_serial(A, B):
     st, g = solve_g(A, B); return solve_c(A, B, st, g)
 
 
+from .pipe_synth import synth_job   # noqa: E402,F401  (numpy only: tests import it without a GPU)
+
+
+def warm_c(n=6, sync=None):
+    """run n synthetic C-stage jobs of different sizes (the fused TorchScript scoring kernels compile on their first calls: two static
+    shapes, then the dynamic-shape kernel; with this the first real solves do not pay for it). Returns the ms of each call."""
+    out = []
+    for k in range(n):
+        A, B, st, g = synth_job(seed=1000 + k, n_pair=(60, 170, 290, 110, 230, 350)[k % 6], pairs=((0, 0), (0, 1), (1, 1), (2, 2), (3, 3), (2, 3))[:(6, 5, 6, 4, 6, 3)[k % 6]])
+        t0 = perf(); RX.setup_rig(None, None); st = solve_c(A, B, st, g)
+        if sync is not None: sync()
+        out.append(round(1e3 * (perf() - t0), 1)); assert st.get('ok') == 1 and st['ninl'] > 0.5 * st['corr_n'], ('warm-up job did not solve', {k_: st.get(k_) for k_ in ('ok', 'ninl', 'corr_n')})
+    return out
+
+
 NP_KEYS = ('c', 'd', 'X', 'q')
 def side_np(Side, cams):
     """the numpy part of a side (what solve_c reads) for the cameras in cams."""
@@ -99,7 +114,7 @@ class CWorker:
         here = os.path.dirname(os.path.abspath(__file__))
         self.p = subprocess.Popen([_s.executable, '-u', os.path.join(here, 'cworker.py'), str(b.fileno())], pass_fds=(b.fileno(),), env=dict(os.environ))
         b.close(); self.conn = Connection(os.dup(a.fileno())); a.close(); self.lock = threading.Lock()
-        self.conn.send({'prio': prio, 'sched_block': os.environ.get('RELLOC_SCHED_BLOCK', '1') == '1'}); self.hello = self.conn.recv()
+        self.conn.send({'prio': prio, 'sched_block': os.environ.get('RELLOC_SCHED_BLOCK', '1') == '1', 'warm': int(os.environ.get('RELLOC_C_WARM', '0'))}); self.hello = self.conn.recv()
         if not self.hello.get('ok'): raise RuntimeError('relloc C worker: ' + str(self.hello.get('err', self.hello))[-2000:])
     def call(self, rig, fx, A_np, B_np, st, g):
         with self.lock:

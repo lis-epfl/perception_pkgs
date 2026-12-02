@@ -6,7 +6,12 @@ Table 6 measured the backbone at 50 instead of 91 ms per keyframe, with the sing
 engines are joined in camera order before the post-processing.
 How the host waits (GL A2r XF_WAIT=evpoll): after the engines are queued the host polls a CUDA event per engine (1-ms sleeps) and queues
 the post-processing only once every backbone is done. A stream sync or a GPU-side wait during a DLA task keeps the GPU's load counter busy
-(~55 % in GL A2r) and holds the stream; the poll leaves the GPU free for the VIO and the receiver meanwhile. Results do not depend on it."""
+(~55 % in GL A2r) and holds the stream; the poll leaves the GPU free for the VIO and the receiver meanwhile. Results do not depend on it.
+Engines whose input is called 'img_norm' (scripts/build_xfeat_engine.py --dla since 1 Dec 2026: file names xfeat_b2n_...) take the
+NORMALISED image: the normalisation (per image: subtract the mean, divide by the standard deviation) is done here in torch, in front
+of them. TensorRT's own normalisation kernel, which the older engines (input 'img') run on the GPU in front of the DLA, has thread
+blocks that wait for each other and can stop the GPU for every MPS client when relloc is below another client
+(review24/latency/RESULT.txt section 9); with those engines the node runs this stage in a helper process (live/xfeat_proc.py)."""
 import os, sys, time
 import torch
 _HERE = os.path.dirname(os.path.abspath(__file__))
@@ -54,21 +59,38 @@ class XFeatDLA:
         self.base.xf = xf; self.base.interp = InterpolateSparse2d('bicubic'); self.base.near = InterpolateSparse2d('nearest'); self.base.bil = InterpolateSparse2d('bilinear')
         if isinstance(parts, str): parts = [(parts, 0)]
         self.E = [DLAEngine(p, c) for p, c in parts]; self.nb = [int(e.engine.get_tensor_shape(e.inputs[0])[0]) for e in self.E]
+        self.pre_norm = [e.inputs[0] == 'img_norm' for e in self.E]
+        if any(self.pre_norm) != all(self.pre_norm): raise RuntimeError('XFeat engines of two kinds (with and without the normalisation)')
+        self.pre_norm = self.pre_norm[0]
         self.S = [torch.cuda.Stream(priority=torch.cuda.Stream.priority_range()[1]) for _ in self.E] if len(self.E) > 1 else None
         self.poll_s = float(poll_s); self.xf = xf
+
+    @staticmethod
+    def normalise(x):
+        """ONNX InstanceNormalization of a one-channel image batch (N, 1, H, W): per image over all pixels, (x - mean) / sqrt(var + 1e-5),
+        var = mean of squares of (x - mean); what the engines with input 'img' do inside. Computed in double precision and rounded to
+        half precision: that is what TensorRT's own kernel (engines built with --fp16) hands to the DLA's input conversion. With it
+        the engines without the kernel give the keypoints, scores and descriptors of the engines with it in 6,611 of 6,616 images
+        (two whole flights, review24/latency G3/nk6 and G3b/nk3b; in the other 5 images 2-4 % of the keypoints differ; the engines
+        with the kernel against themselves: 7,340 of 7,340). Single precision without the rounding moves
+        3 % of the keypoints in nine images of ten."""
+        xd = x.double(); mu = xd.mean((2, 3), keepdim=True); xc = xd - mu; var = (xc * xc).mean((2, 3), keepdim=True)
+        return (xc / torch.sqrt(var + 1e-5)).half().float()
 
     @torch.inference_mode()
     def detect(self, x, top_k=3000, thr=0.05):
         B, _, H1, W1 = x.shape
         assert B == sum(self.nb), f'{B} images for engines of batch {self.nb}'
+        xs = x.float()
+        if self.pre_norm: xs = self.normalise(xs)
         if self.S is None:
-            o = self.E[0](img=x.float()); evs = [torch.cuda.Event()]; evs[0].record()
+            o = self.E[0](**{self.E[0].inputs[0]: xs}); evs = [torch.cuda.Event()]; evs[0].record()
         else:
-            cur = torch.cuda.current_stream(); xs = x.float(); outs = []; evs = []; b0 = 0
+            cur = torch.cuda.current_stream(); outs = []; evs = []; b0 = 0
             for e, s_, nb in zip(self.E, self.S, self.nb):
-                s_.wait_stream(cur)                                    # the input upload is on the current stream
+                s_.wait_stream(cur)                                    # the input upload (and the normalisation) is on the current stream
                 with torch.cuda.stream(s_):
-                    outs.append(e(img=xs[b0:b0 + nb])); ev = torch.cuda.Event(); ev.record(s_); evs.append(ev)
+                    outs.append(e(**{e.inputs[0]: xs[b0:b0 + nb]})); ev = torch.cuda.Event(); ev.record(s_); evs.append(ev)
                 b0 += nb
         while not all(ev.query() for ev in evs): time.sleep(self.poll_s)
         if self.S is not None:

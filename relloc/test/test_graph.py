@@ -138,6 +138,17 @@ def main():
     nA, nB, gA, lA, gB = pair(0.0, 2.5)
     check('two-way: 2.5 deg of yaw apart -> not checked', not gA.own[1].checked and gA.cnt['pair_disagree'] == 1, gA.cnt)
 
+    # event sharing (RELLOC_EVENT_SHARE): a heartbeat whose edges changed marks the graph dirty (the node steps at once); a new own lock is
+    # announced at once even right after a periodic heartbeat; without it the 50-ms gap holds
+    for ev_, want in ((True, True), (False, False)):
+        nA, nB = FakeNode(), FakeNode(); gA, _ = mkgraph(0, nA, event=ev_); gB, _ = mkgraph(1, nB, event=ev_); gA.heard[1] = hrd(1); gB.heard[0] = hrd(0)
+        hb0, _, _ = gA.step(5.0, P[0], 0); nA.lock(1, true_X(W, 0, 1), 5.01); hb1, _, _ = gA.step(5.01, P[0], 0)
+        check(f"event {'on' if ev_ else 'off'}: heartbeat 10 ms after the periodic one {'sent at once' if want else 'held (50-ms gap)'}", hb0 is not None and (hb1 is not None) == want, (hb0 is None, hb1 is None))
+        if ev_:
+            d0 = gB.dirty; gB.on_heartbeat(hb1, 5.012); d1 = gB.dirty; gB.step(5.012, P[1], 0); d2 = gB.dirty
+            gB.on_heartbeat(G.encode_hb(0, 0, gA.session, 5.1, P[0], b'\0' * 6, [(p_, e.eb or 0, e.eid[1], e.X, e.made, e.ref, e.sy, e.checked) for p_, e in gA.own.items()], [], [], []), 5.11); d3 = gB.dirty
+            check('event on: a heartbeat with a new edge marks the graph dirty, the step clears it, a repeated heartbeat does not', (d0, d1, d2, d3) == (False, True, False, False) and gB.out[0]['kind'] == 'adopted', (d0, d1, d2, d3))
+
     # ranking and jobs: 8 other drones, by number; A = 4
     n = FakeNode(); g, logs = mkgraph(4, n)
     for o in (0, 1, 2, 3, 5, 6, 7, 8): g.heard[o] = {'t': 0.0, 'epoch': 0, 'session': 1000 + o, 'pos': P[o % 6], 'mac': bytes([o] * 6), 'edges': {}, 'S': [], 'U': []}

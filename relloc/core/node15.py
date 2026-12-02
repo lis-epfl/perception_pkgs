@@ -19,6 +19,22 @@ import numpy as np, torch, sys, heapq, collections
 import packet_codec as PC, rule15
 from scipy.spatial.transform import Rotation as Rot
 import os
+FAST_DEC = os.environ.get('RELLOC_FAST_DEC', '0') == '1'; FAST_DEC_CHECK = os.environ.get('RELLOC_FAST_DEC_CHECK', '0') == '1'; DEC_CHK = {'n': 0, 'diff': 0}   # review24/latency
+import threading as _th
+_DEC_LOCK = _th.Lock()
+def _dec_same(a, b):
+    if a['hdr'] != b['hdr'] or a['missing'] != b['missing'] or len(a['cams']) != len(b['cams']): return False
+    return all(np.array_equal(x[k], y[k], equal_nan=True) and x[k].dtype == y[k].dtype and x[k].shape == y[k].shape for x, y in zip(a['cams'], b['cams']) for k in ('kpts', 'q', 'step', 'depth', 'idx'))
+def decode_kf(codec, dgrams):
+    """codec.decode_v3(dgrams, reconstruct=False), or its per-camera form (RELLOC_FAST_DEC=1; the same output, checked with RELLOC_FAST_DEC_CHECK=1)."""
+    if not FAST_DEC or not hasattr(codec, 'decode_v3_fast'): return codec.decode_v3(dgrams, reconstruct=False)
+    d = codec.decode_v3_fast(dgrams)
+    if FAST_DEC_CHECK:
+        same = _dec_same(d, codec.decode_v3(dgrams, reconstruct=False))
+        with _DEC_LOCK:
+            DEC_CHK['n'] += 1
+            if not same: DEC_CHK['diff'] += 1
+    return d
 NP_DEQUANT = os.environ.get('NP_DEQUANT', '0') == '1'   # numpy descriptor reconstruction (bit-identical to the export emulation; GPU path differs by fp16 ulps)
 
 
@@ -37,21 +53,64 @@ class PeerCalib:
         return self._tab[c][v, u].astype(np.float64)
 
 
-def peer_side(dec, calib, codec, dev='cuda', image_size=None):
+def peer_side(dec, calib, codec, dev='cuda', image_size=None, prof=None):
     """decoded v3 keyframe -> the per-camera dicts orin_dump.solve takes (side B): descriptors, rays and 3-D points in the peer's
     gravity-aligned rig frame (tilt from the header), camera centres, quality code (1 = fresh)."""
     h = dec['hdr']; Rt = Rot.from_euler('ZYX', [0.0, h['pitch'], h['roll']]).as_matrix(); out = {}
+    import time as _tm
     for c, cm in enumerate(dec['cams']):
         if c >= len(calib.R): break   # round 16: a header announcing more cameras than the calibration has
-        kp = cm['kpts']; n = len(kp)
+        kp = cm['kpts']; n = len(kp); _t0 = _tm.perf_counter()
         Rc = Rt @ calib.R[c]; cc = Rt @ calib.p[c]
         d = calib.rays_cam(c, kp) @ Rc.T if n else np.zeros((0, 3)); d = d / np.maximum(np.linalg.norm(d, axis=1, keepdims=True), 1e-12)
-        X = np.full((n, 3), np.nan); dep = cm['depth']; m = np.isfinite(dep); X[m] = cc + dep[m, None] * d[m]
+        X = np.full((n, 3), np.nan); dep = cm['depth']; m = np.isfinite(dep); X[m] = cc + dep[m, None] * d[m]; _t1 = _tm.perf_counter()
         desc = (torch.from_numpy(codec.dequant_desc(cm['q'], cm['step']).astype(np.float32)).to(dev).half() if NP_DEQUANT else codec.dequant_desc_torch(cm['q'], cm['step'], torch, dev)) if 'q' in cm else torch.from_numpy(cm['desc'].astype(np.float32)).to(dev).half()
         kpt = torch.from_numpy(kp.astype(np.float32)).to(dev)
         out[c] = {'dic': {'keypoints': kpt, 'descriptors': desc.float(), 'scores': None, 'image_size': image_size or (calib.W, calib.H)},
                   'gd': torch.nn.functional.normalize(desc.float(), dim=1), 'c': cc, 'd': d, 'X': X, 'q': np.ones(n, np.float32)}
+        if prof is not None: prof['rays'] = prof.get('rays', 0.0) + 1e3 * (_t1 - _t0); prof['gpu'] = prof.get('gpu', 0.0) + 1e3 * (_tm.perf_counter() - _t1)   # timing only
     return out
+
+
+def peer_side_fast(dec, calib, codec, dev='cuda', image_size=None, prof=None, rays_fn=None):
+    """peer_side with one host-to-device copy per array kind (codes, steps, keypoints of all cameras together) instead of one per camera;
+    the per-camera GPU arithmetic runs on slices of those tensors, the same operations on the same numbers. rays_fn(c, kpts) -> the
+    camera-frame unit rays (float64, (n, 3)), e.g. a table of calib.rays_cam's values; None = calib.rays_cam. Review24/latency
+    (RELLOC_FAST_SIDE; RELLOC_FAST_SIDE_CHECK compares every output with peer_side's)."""
+    cams = [(c, cm) for c, cm in enumerate(dec['cams']) if c < len(calib.R)]
+    if NP_DEQUANT or not cams or any('q' not in cm for _, cm in cams): return peer_side(dec, calib, codec, dev, image_size, prof)
+    import time as _tm
+    h = dec['hdr']; Rt = Rot.from_euler('ZYX', [0.0, h['pitch'], h['roll']]).as_matrix(); out = {}; _t0 = _tm.perf_counter(); np_ = {}
+    for c, cm in cams:
+        kp = cm['kpts']; n = len(kp)
+        Rc = Rt @ calib.R[c]; cc = Rt @ calib.p[c]
+        d = (rays_fn(c, kp) if rays_fn is not None else calib.rays_cam(c, kp)) @ Rc.T if n else np.zeros((0, 3)); d = d / np.maximum(np.linalg.norm(d, axis=1, keepdims=True), 1e-12)
+        X = np.full((n, 3), np.nan); dep = cm['depth']; m = np.isfinite(dep); X[m] = cc + dep[m, None] * d[m]; np_[c] = (cc, d, X, n)
+    _t1 = _tm.perf_counter()
+    if not hasattr(codec, '_Bt'): codec._mut = torch.from_numpy(codec.mu).to(dev); codec._Bt = torch.from_numpy(codec.B).to(dev)   # _Bt last: its presence means both exist
+    off = np.concatenate([[0], np.cumsum([np_[c][3] for c, _ in cams])]).astype(int)
+    Q = torch.from_numpy(np.ascontiguousarray(np.concatenate([cm['q'] for _, cm in cams]))).to(dev)
+    ST = torch.from_numpy(np.ascontiguousarray(np.concatenate([codec.step_float(cm['step']) for _, cm in cams]))).to(dev)
+    KP = torch.from_numpy(np.ascontiguousarray(np.concatenate([cm['kpts'].astype(np.float32) for _, cm in cams]))).to(dev)
+    for k, (c, cm) in enumerate(cams):
+        a, b = int(off[k]), int(off[k + 1]); cc, d, X, n = np_[c]
+        desc = ((Q[a:b].float() * ST[a:b][:, None]) @ codec._Bt + codec._mut).half()
+        out[c] = {'dic': {'keypoints': KP[a:b], 'descriptors': desc.float(), 'scores': None, 'image_size': image_size or (calib.W, calib.H)},
+                  'gd': torch.nn.functional.normalize(desc.float(), dim=1), 'c': cc, 'd': d, 'X': X, 'q': np.ones(n, np.float32)}
+    if prof is not None: prof['rays'] = prof.get('rays', 0.0) + 1e3 * (_t1 - _t0); prof['gpu'] = prof.get('gpu', 0.0) + 1e3 * (_tm.perf_counter() - _t1)   # timing only
+    return out
+
+
+def side_equal(S1, S2):
+    """True when two sides (peer_side / peer_side_fast outputs) hold the same numbers (NaN == NaN)."""
+    if set(S1) != set(S2): return False
+    for c in S1:
+        a, b = S1[c], S2[c]
+        for k in ('c', 'd', 'X', 'q'):
+            if not np.array_equal(a[k], b[k], equal_nan=True): return False
+        if not torch.equal(a['gd'], b['gd']) or not torch.equal(a['dic']['keypoints'], b['dic']['keypoints']) or not torch.equal(a['dic']['descriptors'], b['dic']['descriptors']): return False
+        if tuple(a['dic']['image_size']) != tuple(b['dic']['image_size']): return False
+    return True
 
 
 def _newer(e, cur):
@@ -223,7 +282,7 @@ class Node:
         if h is not None and p.lock.locked and not self._maint_due(p, self._peer_time(p, h)):
             p.finish(kf); return {'hdr': h, 'cams': [], 'missing': [], 'skipped': 'rate'}, []   # rate gate: header only, no decode
         try:
-            dec = p.codec.decode_v3(e['dg'], reconstruct=False)
+            dec = decode_kf(p.codec, e['dg'])
         except Exception:
             p.n_bad += 1; p.finish(kf); return None, []
         p.finish(kf)

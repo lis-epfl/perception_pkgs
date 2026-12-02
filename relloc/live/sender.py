@@ -22,6 +22,7 @@ old poses are dropped (sender_lean kept the whole sequence); reset() drops partn
 sender_lean's docstring asks of a flight sender (with reset_on_epoch=False the epoch only restarts the health, as in sender_lean);
 the floor is a 0-d tensor on the device, which the captured CUDA graph reads at every replay (a Python float would be baked into the
 graph at capture), and gcompute also returns the parallax cosine of every query (OUT['par']) for the memory gate."""
+import time
 import numpy as np, torch
 from . import paths
 import packet_codec
@@ -139,10 +140,10 @@ class LiveSender:
         if self.epoch is not None and epoch != self.epoch:
             if self.reset_on_epoch: self.reset()
             else: self.HEALTH.clear()
-        self.epoch = epoch; self._set_floor(tk)
+        self.epoch = epoch; self._set_floor(tk); _p = time.perf_counter; _t0 = _p()
         RB_D, RB_B, RB_V, RB_R, RB_P, RB_S, RB_I, SB, OUT = self.RB_D, self.RB_B, self.RB_V, self.RB_R, self.RB_P, self.RB_S, self.RB_I, self.SB, self.OUT
         NC, NQ, PNX, dev = self.NC, self.NQ, self.PNX, self.dev
-        self.ingest(k, feats, R_, p_, pb_, y_); Rk, pk, pbk, yaw = self.POSE[k]; s = k % self.DEPTH
+        self.ingest(k, feats, R_, p_, pb_, y_); Rk, pk, pbk, yaw = self.POSE[k]; s = k % self.DEPTH; _t1 = _p()
         past = [k + d for d in self.DS if (k + d) in self.POSE and np.linalg.norm(self.POSE[k + d][2] - pbk) >= self.MIN_BASE]
         parts = [[((kk % self.DEPTH), c, kk) for kk in past] for c in range(NC)]
         sl = torch.tensor([[p[m][0] if m < len(p) else s for m in range(PNX)] for p in parts], device=dev); cm = torch.tensor([[p[m][1] if m < len(p) else c for m in range(PNX)] for c, p in enumerate(parts)], device=dev)
@@ -160,14 +161,21 @@ class LiveSender:
             torch.cuda.current_stream().wait_stream(st); g = torch.cuda.CUDAGraph()
             with torch.cuda.graph(g, capture_error_mode=self.CAPTURE_MODE): self.gcompute()
             self.GR[0] = g   # only a completed capture is kept (a failed one is retried at the next keyframe)
-        self.GR[0].replay()
-        ok = OUT['ok'].cpu().numpy(); idx = np.where(ok)[0]; cams = idx // NQ; q = idx % NQ
+        _t2 = _p(); self.GR[0].replay()
+        ok = OUT['ok'].cpu().numpy(); _t3 = _p(); idx = np.where(ok)[0]; cams = idx // NQ; q = idx % NQ
         out = (RB_I[s].cpu().numpy()[cams, q], cams, OUT['n3'].cpu().numpy(), OUT['Xrg'][torch.from_numpy(idx).to(dev)].cpu().numpy(), OUT['qz'].cpu(), q)
+        _t4 = _p()
         if self.MEM_MIN > 0: out = self.depth_memory(k, s, out, idx)
-        n_tri = int(len(idx)); n_mem = int(len(out[5]) - len(idx))
-        ki, cams_, n3c, Xrg_, b = self.build_packet(k, s, out, rp, tk, age, epoch)
-        return b, {'n_tri': n_tri, 'n_mem': n_mem, 'n3_packet': [int(x) for x in n3c], 'n_partners': len(past), 'health': self.HEALTH[-1] if self.HEALTH else 0.0, 'hl': self._hl,
+        n_tri = int(len(idx)); n_mem = int(len(out[5]) - len(idx)); _t5 = _p()
+        ki, cams_, n3c, Xrg_, b = self.build_packet(k, s, out, rp, tk, age, epoch); _t6 = _p()
+        # where the time goes (ms; timing only): ingest (launches), partner buffers, graph replay until its result is on the host, the other
+        # results back, depth memory, packet (selection + PCA codes on the GPU, then enc = the bit packing on the CPU)
+        self._prof = {'ing': round(1e3 * (_t1 - _t0), 1), 'set': round(1e3 * (_t2 - _t1), 1), 'gr': round(1e3 * (_t3 - _t2), 1), 'out': round(1e3 * (_t4 - _t3), 1),
+                      'mem': round(1e3 * (_t5 - _t4), 1), 'pkt': round(1e3 * (_t6 - _t5), 1), 'enc': round(1e3 * self._enc, 1)}
+        return b, {'prof': self._prof, 'dec': self._twin, 'n_tri': n_tri, 'n_mem': n_mem, 'n3_packet': [int(x) for x in n3c], 'n_partners': len(past), 'health': self.HEALTH[-1] if self.HEALTH else 0.0, 'hl': self._hl,
                    'floor_deg': self.floor}
+
+    TWIN = False   # review24/latency: also return what a receiver decodes from the packet (packet_codec.Codec.twin_v3; the node builds its own solve side from it)
 
     # ---- sender_lean.depth_memory
     def depth_memory(self, k, s, out, idx):
@@ -215,5 +223,6 @@ class LiveSender:
             camsd.append({'kpts': kp[va], 'q': qz[c][va], 'step': step[c][va], 'depth': dep[va]}); n3c[c] = int(np.isfinite(dep[va]).sum())
         OUT = self.OUT; fr = float(OUT['n3v']) / max(float(OUT['nok']), 1.0) if 'n3v' in OUT else 0.0; self.HEALTH.append(fr); hl = int(round(255 * float(np.median(self.HEALTH[-10:])))); self._hl = hl
         hdr = {'t': tk, 'roll': rp[0], 'pitch': rp[1], 'yaw': yaw, 'x': pbk[0], 'y': pbk[1], 'z': pbk[2], 'epoch': ep & 0xFF, 'age_s': age, 'health': hl, 'basis': 0}
-        b = self.CODEC.encode_v3(self.DRONE_ID, k, hdr, camsd)
+        _e0 = time.perf_counter(); b = self.CODEC.encode_v3(self.DRONE_ID, k, hdr, camsd); self._enc = time.perf_counter() - _e0
+        self._twin = self.CODEC.twin_v3(b, camsd) if self.TWIN else None
         return ki, cams, n3c, Xrg, b

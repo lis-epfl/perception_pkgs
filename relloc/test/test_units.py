@@ -7,7 +7,9 @@
   lens    unproject with zero lens terms = the 8-number KB4 path bit for bit; reference values with terms (relloc2 review21 md21)
   calib   calibration datagram round trip
   engine  RELLOC_XFEAT_ENGINE: auto takes the DLA pair paths.ENGINE_DLA2, else the DLA engine paths.ENGINE_DLA, else the GPU engine paths.ENGINE, if it exists and the rig is 4 x 1280 x 800, else PyTorch; torch;
-          a path must exist"""
+          a path must exist; auto falls back to the engines built before 1 Dec 2026 (with TensorRT's normalisation); paths.has_trt_norm
+  proc    RELLOC_XFEAT_PROC: the default runs the image stage in its helper process with any DLA engine (relloc_node.xf_own_process)
+  norm    XFeatDLA.normalise = InstanceNorm in double precision rounded to half precision"""
 import os, sys, numpy as np
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from live import paths, six, lens, calib as CAL
@@ -94,5 +96,44 @@ with tempfile.TemporaryDirectory() as d:
         try: paths.xfeat_backend(*bad); r.append(False)
         except SystemExit: r.append(True)
 check('engine', all(r), r)
+old_pair = '+'.join(os.path.expanduser(x) for x in paths.ENGINE_DLA2_OLD); old_single = os.path.expanduser(paths.ENGINE_DLA_OLD)
+r2 = [paths.xfeat_backend('auto', *rig, exists=lambda p: p in old_pair.split('+')) == (old_pair, 'auto'),
+      paths.xfeat_backend('auto', *rig, exists=lambda p: p == old_single) == (old_single, 'auto'),
+      paths.has_trt_norm(old_pair), not paths.has_trt_norm(pair), paths.has_trt_norm(old_single), not paths.has_trt_norm(os.path.expanduser(paths.ENGINE_DLA)),
+      paths.has_trt_norm(os.path.expanduser(paths.ENGINE))]
+check('engine: auto falls back to the engines built before 1 Dec 2026; which engines hold TensorRT\'s normalisation', all(r2), r2)
+with tempfile.TemporaryDirectory() as d:      # the engine file itself says which kind it is, whatever its name
+    fo = os.path.join(d, 'xfeat_b2n_x_dla0.engine'); open(fo, 'wb').write(b'..img..InstanceNormalization..'); fn = os.path.join(d, 'any_name_dla1.engine'); open(fn, 'wb').write(b'..img_norm..Conv..')
+    check('engine kind is read from the file (input img_norm, no InstanceNormalization layer)', paths.has_trt_norm(fo) and not paths.has_trt_norm(fn) and paths.has_trt_norm(fn + '+' + fo))
+import relloc_node as RN          # RELLOC_XFEAT_PROC: where the image stage runs (the node's decision; no GPU, no ROS needed for it)
+with tempfile.TemporaryDirectory() as d:
+    def mk(name, body):
+        f = os.path.join(d, name); open(f, 'wb').write(body); return f
+    newp = mk('n_dla0.engine', b'..img_norm..Conv..') + '+' + mk('n_dla1.engine', b'..img_norm..Conv..')
+    oldp = mk('o_dla0.engine', b'..img..InstanceNormalization..') + '+' + mk('o_dla1.engine', b'..img..InstanceNormalization..')
+    gpu = mk('g_fp16.engine', b'..img..InstanceNormalization..'); keep = os.environ.get('RELLOC_XFEAT_PROC'); mps0 = RN.mps_state
+    def own(v, eng, server=False, prio='1'):
+        os.environ.pop('RELLOC_XFEAT_PROC', None)
+        if v is not None: os.environ['RELLOC_XFEAT_PROC'] = v
+        RN.mps_state = lambda: {'pipe_dir': '', 'server': server, 'client_priority': prio}
+        return RN.xf_own_process(eng)
+    try:
+        r3 = [own(None, newp), own(None, oldp), own('', newp), own('1', newp), own('1', oldp),              # default / empty / 1: any DLA engine
+              not own(None, gpu), not own('1', gpu), not own(None, None),                                    # never without a DLA engine
+              not own('0', newp), not own('0', oldp, True),                                                  # 0: never
+              not own('auto', newp, True), own('auto', oldp, True), not own('auto', oldp, False), not own('auto', oldp, True, '0')]   # auto: only the dangerous case
+        RN.mps_state = lambda: {'pipe_dir': '', 'server': True, 'client_priority': '1'}      # the node below another MPS client
+        w = [RN.xf_unprotected(oldp, False) is not None, RN.xf_unprotected(oldp, True) is None, RN.xf_unprotected(newp, False) is None, RN.xf_unprotected(gpu, False) is not None]
+        RN.mps_state = lambda: {'pipe_dir': '', 'server': True, 'client_priority': '0'}; w.append(RN.xf_unprotected(oldp, False) is None)   # not below anyone: no warning
+    finally:
+        RN.mps_state = mps0; os.environ.pop('RELLOC_XFEAT_PROC', None)
+        if keep is not None: os.environ['RELLOC_XFEAT_PROC'] = keep
+    check('RELLOC_XFEAT_PROC: default (also empty, 1) = helper with any DLA engine; 0 = never; auto = only an engine with TensorRT\'s normalisation below another MPS client', all(r3), r3)
+    check('warning exactly for an engine with TensorRT\'s normalisation inside the node below another MPS client', all(w), w)
+import torch
+from live.xfeat_dla import XFeatDLA
+torch.manual_seed(0); x_ = (torch.rand(2, 1, 40, 64) * 255).round(); y_ = XFeatDLA.normalise(x_); z_ = torch.nn.functional.instance_norm(x_.double(), eps=1e-5)
+check('normalise (in front of the engines without TensorRT\'s normalisation) = InstanceNorm in double precision, rounded to half precision',
+      y_.dtype == torch.float32 and bool((y_ == z_.half().float()).all()), f'{float((y_.double() - z_).abs().max()):.1e} from the unrounded value')
 
 print('ALL PASSED' if not FAIL else f'FAILED: {FAIL}'); sys.exit(1 if FAIL else 0)

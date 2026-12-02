@@ -118,7 +118,7 @@ class Ros2:
         self.qos = QoSProfile(reliability=ReliabilityPolicy.BEST_EFFORT, history=HistoryPolicy.KEEP_LAST, depth=self.depth,
                               durability=DurabilityPolicy.VOLATILE)
         self._MT = UInt8MultiArray; self._deser = deserialize_message; self._msg = UInt8MultiArray()
-        self.graph = bool(graph); pre = self.PREFIX_CTL if self.graph else self.PREFIX; self.pre = pre
+        self.graph = bool(graph); pre = self.PREFIX_CTL if self.graph else self.PREFIX; self.pre = pre; self.notify = None
         self.topic = f'{pre}{self.own}'; self.pub = self.node.create_publisher(UInt8MultiArray, self.topic, self.qos)   # graph: the control topic
         self.pubk = {r: self.node.create_publisher(UInt8MultiArray, f'{tp}{self.own}', self.qos) for r, tp in self.PREFIX_KF.items()} if self.graph else {}
         self._re = re.compile('^' + re.escape(pre) + r'(\d{1,3})$')
@@ -180,6 +180,7 @@ class Ros2:
             r = info['received_timestamp']; s[1].append((r - info['source_timestamp']) * 1e-6); s[2].append((time.time_ns() - r) * 1e-6)
         try: self.q.put_nowait((g, t, ('ros2', tp)))
         except queue.Full: self.n_drop += 1
+        if self.notify is not None: self.notify()   # review24/latency: wakes the node's receiver loop (RELLOC_EVENT_LOOP)
 
     def _drain(self):
         for tp, s in list(self.subs.items()):
@@ -190,6 +191,9 @@ class Ros2:
 
     def _rx(self):
         from rclpy.executors import ExternalShutdownException
+        try:
+            import ctypes; ctypes.CDLL(None).prctl(15, b'rl-rx', 0, 0, 0)
+        except Exception: pass
         t_disc = -1e18; t0 = time.monotonic()
         while self._run and self.ctx.ok():   # a SIGINT shuts down every context of the process, this one too
             try:

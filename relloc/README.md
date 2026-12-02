@@ -51,7 +51,7 @@ Raw UDP instead of ROS 2: `export RELLOC_TRANSPORT=udp RELLOC_DEST=192.168.1.106
 | `RELLOC_PARMIN_EARLY_S` | 8 | seconds after the latch at which the floor changes to `RELLOC_PARMIN_DEG` |
 | `RELLOC_PARMIN_DEG` | 6 | the floor after the change |
 | `RELLOC_MEM_GATE_DEG` | 8 | a keyframe becomes a camera's depth memory only when at least 100 of its points reach this parallax, and only those points are stored. 0 = no gate |
-| `RELLOC_XFEAT_ENGINE` | auto | `auto`: XFeat's backbone runs on both DLA cores, two images on each (`~/relloc_engines/xfeat_b2_800x1280_dla0_int8.engine` + `..._dla1_int8.engine`, from `build_xfeat_engine.py --dla`) when both exist; else on DLA core 0 alone (`xfeat_b4_800x1280_dla0_int8.engine`, `--dla --single`); else on the GPU (`xfeat_b4_800x1280_fp16.engine`, `build_xfeat_engine.py`); else in PyTorch with a warning. An engine that does not load falls back to the next. `dla2` / `dla` / `gpu`: that engine (required); `torch`: PyTorch; a path, or two joined by `+`: those engines (a file name with `_dla<k>` runs on DLA core k) |
+| `RELLOC_XFEAT_ENGINE` | auto | `auto`: XFeat's backbone runs on both DLA cores, two images on each (`~/relloc_engines/xfeat_b2n_800x1280_dla0_int8.engine` + `..._dla1_int8.engine`, from `build_xfeat_engine.py --dla`; else the pair built before 1 Dec 2026, `xfeat_b2_...`, whose helper process then runs above the VIO: `RELLOC_XFEAT_PROC`) when both exist; else on DLA core 0 alone (`xfeat_b4n_800x1280_dla0_int8.engine`, `--dla --single`, or the older `xfeat_b4_...`); else on the GPU (`xfeat_b4_800x1280_fp16.engine`, `build_xfeat_engine.py`); else in PyTorch with a warning. An engine that does not load falls back to the next. `dla2` / `dla` / `gpu`: that engine (required); `torch`: PyTorch; a path, or two joined by `+`: those engines (a file name with `_dla<k>` runs on DLA core k) |
 | `RELLOC_DLA_CORE` | from the engine name | the DLA core of a single DLA engine (0 or 1) |
 | `RELLOC_KF_HZ` | 4 | keyframes per second (the image sets on a 1/RELLOC_KF_HZ grid: at 30 Hz cameras 4 Hz keeps 7 and 8 sets apart in turn). 5 = before 2026-11-30 |
 | `RELLOC_PIPELINE` | 1 | 1 = the pipelined receiver (section "GPU sharing and the receiver"); 0 = one solve at a time in the receiver thread, as before 2026-11-30 |
@@ -62,6 +62,7 @@ Raw UDP instead of ROS 2: `export RELLOC_TRANSPORT=udp RELLOC_DEST=192.168.1.106
 | `RELLOC_TRI_PAD` | 0 | 80 = the sender's triangulation product on rows of 80 numbers (64 + 6 + zeros) instead of 70: about 12 ms less GPU per keyframe on the Orin, but not bit-exact (the product's fp16 rounding changes and a few matches tie differently: the parity hash changes on the workstation and on the Orin). 0 = the evaluated product |
 | `RELLOC_SCHED_BLOCK` | 1 | host threads that wait for the GPU sleep instead of spinning on a core (no result changes) |
 | `RELLOC_MPS_PRIORITY` | 1 | `run_relloc.sh`: relloc's CUDA MPS client priority (1 = below the VIO's 0) |
+| `RELLOC_XFEAT_PROC` | 1 | XFeat's image stage in its own process, `live/xfeat_proc.py` (section "GPU sharing and the receiver"). `1` (the arrangement chosen for flight on 1 Dec 2026): with any DLA engine. With the engines built since 1 Dec 2026 (`xfeat_b2n_...`) the helper takes the node's own MPS priority: there is nothing to protect, the receiver just no longer shares its process with the stage (first lock about 0.1 s earlier than with the stage in the node, 0.7 GB more memory). With a DLA engine built before 1 Dec 2026 (`xfeat_b2_...`, TensorRT's own image normalisation inside) the helper runs at MPS client priority 0, above the VIO: that engine inside the node can freeze the GPU. `auto`: a helper only for those old engines, and only when an MPS server is found and the node's client priority is above 0. `0`: never (not safe with the old engines beside the VIO: the node warns at its start). `RELLOC_XFEAT_PROC_PRIO`: the helper's MPS priority by hand. `RELLOC_XFEAT_PROC_TIMEOUT` (3 s): a request not answered in that time is an error for that keyframe; the node never sends a signal to the helper |
 | `RELLOC_CPUS` / `RELLOC_NICE` | 4-7 / 5 | `run_relloc.sh`: the cores relloc (and its C worker) may use, and its nice value |
 | `RELLOC_LOG_DIR` | ~/relloc_logs | one `relloc_<id>_<time>.jsonl` per run |
 | `RELLOC_POSE_TOPIC` | /poseimu | the VIO pose (`run_online_msckf`, PoseWithCovarianceStamped; `RELLOC_POSE_MSG_TYPE=nav_msgs/msg/Odometry` for an odometry topic) |
@@ -123,6 +124,48 @@ relloc_explained.txt 7.34 J-L and 7.35 G; harness GL/orin/zse and GL/orin/tdm):
   2026-11-30 the backbone runs on both DLA cores, two images each, at the same time: its keypoints, scores and descriptors are identical
   to those of the single-core engine (160 of 160 images), the backbone takes 69 instead of 108 ms per keyframe on an idle board, the sender
   ~45 ms less (see "Tested"), at +0.02-0.03 GPU busy (each engine runs its first and last layers on the GPU).
+- **The image normalisation is done in torch, not by TensorRT** (engines `xfeat_b2n_...`, `build_xfeat_engine.py --dla` since 1 Dec
+  2026). The DLA cannot do XFeat's first step, the normalisation of the image, and TensorRT runs it on the GPU in front of each DLA
+  engine. Its main kernel has 16 thread blocks of 768 threads, every thread place of the GPU's 8 processors, and the blocks wait
+  for each other inside the kernel (each adds 1 to a counter and loops until it reads 8, the blocks of its image): a block that
+  is placed before the others of its image loops and keeps its place. CUDA turns the MPS client priority into the launch group
+  of every kernel (priority 0: group 4 on a high-priority stream, 7 on a default one, the VIO's; priority 1: 10 / 37 / 63) and
+  the GPU serves lower groups first. With that kernel in a client BELOW the VIO the GPU can stop for every client, the VIO
+  included, with no error: in each of the 8 freezes that were captured, such a kernel had been launched and never ended, and VIO
+  kernels launched within a fraction of a millisecond of it never ended either (review24/latency/RESULT.txt section 9; a
+  two-program reproducer in review24/latency/freeze/repro). The reading: the kernel gets only part of its blocks placed, a kernel
+  of the client above is served before the missing ones, and it cannot run on processors that looping blocks hold.
+  The engines are therefore built from the same graph cut after the normalisation (`core/data/xfeat_b2n_800x1280.onnx`, input
+  `img_norm`, same INT8 scales) and `live/xfeat_dla.py` normalises in torch with ordinary kernels: in double precision, rounded to
+  half precision, which is what TensorRT's kernel hands on (in plain single precision 3 % of the keypoints move). Compared with
+  the engines that hold TensorRT's normalisation on every camera set of two whole flights: keypoints, scores and descriptors
+  identical in 6,611 of 6,616 images; in the other 5 images 2-4 % of the keypoints differ. In the freeze test at the worst timing:
+  0 freezes in 14 runs (10,625 runs of the stage) against 11 of 18 runs with the engines that hold the kernel; with a hand-written
+  kernel of the same kind put back in front of the new engines 6 of 6 runs froze, with the same kernel minus its wait 0 of 6. The VIO's latency
+  is unchanged. The stage takes 5-10 ms longer, and with the stage in the node's process the first lock came about 0.09 s later
+  than with the old engines (median of 6 runs against 12); the steady state +4 to +8 ms. In the helper process of the next
+  item (the default) that delay of the first lock is gone.
+  Rebuild the engines on every drone (`build_xfeat_engine.py --dla`, 1.5 min each).
+- **The image stage in its own process** (`live/xfeat_proc.py`, `RELLOC_XFEAT_PROC`, on by default: the arrangement chosen for
+  flight on 1 Dec 2026). The node hands the four images to a helper process and gets keypoints, scores and descriptors back
+  through shared memory: the numbers of the in-process stage, exact copies.
+  With the engines built since 1 Dec 2026 the helper runs at the node's own MPS priority. It takes the stage out of the node's
+  Python process, which the receiver otherwise shares with it: image to first lock 0.31 s [0.25-0.35] in 26 runs against 0.39 s
+  [0.27-0.50] in 18 runs with the stage in the node. On one recorded peer the first lock came 0.16 s earlier in every run (5.83 s
+  in 9 runs against 5.98 s in 7). On the other one the lock is completed by one of two successive keyframes of the peer, 0.2 s
+  apart, in every arrangement (numerical noise in the VIO's poses decides which: `review24/latency/RESULT.txt` 9h), and there the
+  helper showed no advantage. The VIO's latency stayed where it is (90th percentile 16.4-19.0 ms in 9 whole flights against
+  16.0-18.3), 0.7 GB more memory. In 40 runs beside the VIO (19 whole flights, 16,584 keyframes): no stall; 34 locks graded
+  against motion capture, none wrong. `RELLOC_XFEAT_PROC=0` keeps the stage in the node.
+  With engines built before 1 Dec 2026 (`xfeat_b2_...`, TensorRT's normalisation inside; `RELLOC_XFEAT_ENGINE=auto` takes them
+  when the new ones are missing) the helper runs at MPS client priority 0 on high-priority streams (group 4, the first: nothing
+  is served before the kernel's blocks) and the node keeps priority 1 for everything else. No freeze in 12 whole flights; but
+  the stage's GPU part is then served before the VIO: +2 to +9 ms on the VIO's frame-to-pose time at the 90th percentile
+  (median unchanged). Rebuilding the engines removes that.
+  The GPU-only engine (`build_xfeat_engine.py` without `--dla`, the node's last fallback) still holds TensorRT's normalisation
+  kernel. It did not freeze in 22 test runs, but it is not covered by the helper: the node warns at its start when it runs
+  below another MPS client. Do not run a TensorRT engine whose kernels wait for each other in an MPS client that is below
+  another client (`review24/latency/freeze/sass.py` finds such kernels in a running process).
 - **Nearest first** and **4 Hz** cut the receiver's work. In relloc2's replays (GL/sched) the nearest-first rule took 31-58 % fewer
   LighterGlue solves per searched peer; lock recall -0.0 points on the drones' recordings (one wrong lock against none), -0.7 on EuRoC,
   ~0 on TUM-VI and UZH-FPV; lock time unchanged. 4 Hz was the user's choice for the GPU load (relloc2 KS2: about a third less load).
@@ -251,7 +294,7 @@ explain 8.11), with best-guess settings: the strategy study that was to choose t
   subscription is the request, so keyframes go only to the drones that asked. A switch keeps the old subscription until the new one
   delivers (at most 1.5 s). Two drones on the ad-hoc link (30 Nov, rt_match test): a new subscription delivered after 8-12 ms (median),
   26-93 ms (p99), 0 timeouts in 600, also under radio load like 6 drones taking off.
-- **Heartbeat**: 10 Hz (`RELLOC_HB_HZ`) on the control topic, and at once (at least 50 ms apart) when an own lock is made, refreshed or
+- **Heartbeat**: 10 Hz (`RELLOC_HB_HZ`) on the control topic, and at once (at least 50 ms apart; no spacing with `RELLOC_EVENT_SHARE=1`) when an own lock is made, refreshed or
   dropped: drone, VIO epoch, session, position in its own VIO world, radio MAC, its live locks (37 B + 33 B per lock).
 - **Locks are edges**, used at once by every drone that hears them (no reverse-lock confirmation needed); one lock serves both directions.
   An edge lives `RELLOC_GRAPH_TTL_S` (10 s) after its last refresh (an agreeing maintenance solve). An own lock not refreshed in time is
@@ -302,6 +345,91 @@ explain 8.11), with best-guess settings: the strategy study that was to choose t
     heartbeats passed within 0.1 s of the pair's second lock (1.6-7.5 cm, 0.06-0.32 deg; no disagreement). Two drones: locks 1.51 /
     1.58 s after the first packet, 4.2 / 7.2 cm (p50 / p90) both ways, no wrong lock or solve, no withdrawal. Three drones: every drone
     knew both others within 2.2 s of take-off; the triangle checks passed.
+
+## Latency (RELLOC_FAST=1)
+
+Off by default: with `RELLOC_FAST=0` the node computes the same numbers in the same order as before (it only keeps a few more counters
+and log fields). `RELLOC_FAST=1` turns on the settings below (relloc2 review24/latency, 30 Nov - 1 Dec 2026); each can also be set on
+its own, e.g. `RELLOC_FAST=1 RELLOC_INTAKE=0`. The start summary and `--check` print them (`latency`). Switch a fleet together: a
+receiver takes the other drone's sender delay to be its own (`_peer_time`), so one fast and one slow drone would misjudge each other's
+keyframe times by the difference (about 0.1 s).
+
+**What is measured.** From the image of the newest keyframe a lock uses to the moment every other drone has the transform through that
+lock (graph mode: its heartbeat arrived and their graph gave the transform). The exposure is the camera delay earlier (the June
+recordings stamp the arrival, 39-47 ms after the exposure). Also: how long after take-off every drone has the transform.
+| bench (Orin NX, GPU 612 MHz, both DLA cores, MPS; replays at real time) | 5ecf991 | `RELLOC_FAST=1` | runs |
+|---|---|---|---|
+| two nodes on one board (nxt3 + nxt6, s3) | 1250 ms [800-1324] | 381 ms [347-517] | 5 / 8 |
+| the same drones, session s2 | 878 ms | 419 ms | 2 / 2 |
+| one node beside the flight VIO + a recorded peer | 1009 ms [890-1127] | 312 ms [242-366] | 2 / 18 |
+| three drones, flight-like, per pair | 1492 ms [1381-1785] | 419 ms [268-550] | 6 / 12 pairs |
+| two nodes, pair mode (`RELLOC_GRAPH=0`) | 1058 ms | 488 ms | 1 / 1 |
+
+Median [min-max]. Every drone has the transform 0.75 s after take-off instead of 1.76 s (flight-like bench). Accuracy against the
+motion capture is unchanged: no wrong lock in any run; first-lock error 3.8 / 6.7 cm (p50 / p90, 62 pairs) against 4.1 / 7.2 cm
+(30 pairs); held error 3.9 against 3.7 cm. The sender's packets are bit-identical to 5ecf991's. With `RELLOC_POSE_LATE=0` (the
+sender waits for the pose first, as before) the flight-like figure was 320 ms [309-555] against a peer in the images-first order.
+
+**The GPU freeze beside the VIO (found during these tests, 1 Dec 2026; diagnosed the same day, fixed since the commit after
+5ecf991).** The image stage as it was up to 5ecf991 (`live/xfeat_dla.py` with the DLA engines built until then) could stop for good
+while it waited for the DLA engines, and the VIO, which
+shares the GPU through the MPS server, stopped with it; it came in 6 of 18 whole-flight replays with `RELLOC_FAST=1` and in 0 of 12
+with the pose-first order, which only meets the bad timing less often. Cause: TensorRT's normalisation kernel in front of each DLA
+engine has thread blocks that wait for each other, and relloc ran below the VIO (section "GPU sharing and the receiver"). Fix:
+engines without that kernel (`build_xfeat_engine.py --dla`), the normalisation in torch, and the image stage in a helper process
+(`RELLOC_XFEAT_PROC`, default 1), which with engines built before runs above the VIO. `RELLOC_XFEAT_PROC=0` with the old engines gives
+the old behaviour back and is NOT safe beside the VIO at `RELLOC_MPS_PRIORITY=1`. Record: `review24/latency/RESULT.txt` section 9.
+
+**Where the time went before.** (1) The C stage (RANSAC worker process) scores hypotheses with a TorchScript kernel that is compiled
+during its first calls: 0.3 s, 0.5 s, 0.1 s and 0.1 s for the first four solves after start, 0.02 s afterwards, and the first lock is
+made of exactly those solves, queued behind each other. (2) The inputs of a solve (the two sides: decoded packet, rays, descriptors on the GPU)
+were built inside the solve, 60-150 ms for the own side with twelve small host-to-device copies. (3) The rclpy executor took 0.34 of a
+core for the node's inputs (about 1 ms of interpreter time per callback at 120 images and 190 IMU messages per second), and every
+thread of the node waits for the same interpreter lock. (4) The sender waited for the VIO pose after the keyframe before it started on
+the images (the estimator publishes 7.5 poses per second in flight). (5) A lock reached the other drones at the next 50-ms graph step
+and 10-Hz heartbeat.
+
+**The settings** (all only move work in time, or build the same numbers another way; "check" = a switch that builds both ways on every
+call and counts the differences):
+
+| setting | what it does | why the numbers stay |
+|---|---|---|
+| `RELLOC_C_WARM=6` | the C worker solves six synthetic jobs at start (live/pipe_synth.py; the kernel is slow for four) | RANSAC is seeded per call and every job sets its own rig and thresholds; one real job run eight times in a fresh worker returned the same numbers on every call (measured on one job: the kernel's compiled form is the one state that carries over) |
+| `RELLOC_EVENT_SHARE=1` | the graph steps at once when a lock is made or lost and when a heartbeat changes an edge, and the heartbeat leaves at once (no 50-ms spacing); finished solves are handled first in a receiver pass; the sender wakes the receiver. The last two also act without the graph | the same step, earlier |
+| `RELLOC_EVENT_LOOP=1` | the receiver loop sleeps until a datagram, an own keyframe, a finished stage, the next graph step or heartbeat (at most 50 ms; 20 ms without the graph; 3 ms while a received keyframe is incomplete). Needs EVENT_SHARE, the ros2 transport and the pipelined receiver; otherwise it does nothing | timing only |
+| `RELLOC_PREP=1`, `RELLOC_OWN_EARLY=1` | a prep thread builds side B when a keyframe is decoded and, while a drone is searched, side A when the own keyframe is sent; each is built once and reused | the same function on the same packet; solves only read the sides |
+| `RELLOC_FAST_SIDE=1` | sides with three host-to-device copies instead of twelve; the own packet's decoded form straight from the encoder (`Codec.twin_v3`); the own rays from a table of every whole pixel (98 MB) | per-camera arithmetic unchanged; check `RELLOC_FAST_SIDE_CHECK=1` |
+| `RELLOC_FAST_DEC=1` | received packets decoded once per camera instead of once per datagram | check `RELLOC_FAST_DEC_CHECK=1` |
+| `LG_FAST_OUT=1` | the matcher's results in two device-to-host copies instead of about eighteen | check `LG_FAST_OUT_CHECK=1` |
+| `RELLOC_RAY_LUT=1` | the sender's pixel -> ray from the same table (11 ms less per keyframe) | check `RELLOC_RAY_LUT_CHECK=1` |
+| `RELLOC_POSE_LATE=1` | while the VIO publishes, the sender starts on the images at once and asks for the VIO pose after XFeat (`wait_ms` in the log is then the image wait only) | the pose no longer depends on the asking time (`VioBuffer(bias_at_pose=True)`: the interval that ends at the first pose at or after the keyframe, with the gyro bias as it was at that pose, which is what an on-time sender uses) |
+| `RELLOC_IMU_RAW=1` | the gyro read from the serialized PX4 message | the first 200 messages are compared with the deserialized ones; at the first difference the node warns and reads deserialized messages from then on |
+| `RELLOC_INTAKE=1` | images, IMU and VIO pose are taken by one thread from a wait set (as live/transport.py takes the datagrams) instead of by the rclpy executor; falls back to the executor when this rclpy has no such wait set | the same messages to the same handlers |
+
+**Checked on the Orin** (the final files, every check switch on, replays of the June recordings; two nodes on one board and one node
+beside the flight VIO): 0 differences in every check: ray table on 1,428 keyframes, the two sides on 153 builds, the decoder on 77
+received keyframes, the matcher's output on 490 calls, the gyro on 200 messages per node. The pose rule is tested on the workstation
+(`test/test_latency.py`: asked 0 to 3 poses late, at instants on a pose stamp and 1 us, 60 ms and 130 ms before one, across a VIO
+restart: equal to the on-time answer in every case). What is not bit-reproducible between two runs is the replay itself, with or
+without these settings: which image sets become keyframes when one is skipped, and messages the transport drops (0.2-2 % of the IMU and
+pose messages with two nodes on one board), so two runs are compared by their statistics.
+
+**Accuracy** (mocap, the same recordings): 0 wrong locks in every run, baseline and fast. Whole flights with two nodes (185 s and
+212 s): held error 3.8-4.6 cm median / 7.0-8.4 cm p90 before, 4.1-4.5 / 6.6-7.8 cm with `RELLOC_FAST=1`; rotation 0.63-0.77 deg
+median in both; solves more than 20 cm off 5 of 709 before, 8 of 717 with it (none of the 8 would be used for a lock).
+
+**What did not help** (measured, not in the code): a two-stage sender (the stages contend with the receiver), a shorter interpreter
+switch interval, one long sleep before the DLA polls, two solves' camera pairs in one matcher call (the matcher costs 4.2 ms per pair,
+linear), solving against the nearest own keyframe already processed instead of waiting for a nearer one.
+
+**Memory.** The ray table is 98 MB of host memory; side B of a received keyframe stays on the GPU while the keyframe is kept (5 s
+while its drone is searched, about 20 keyframes); an own side is built for every own keyframe while a drone is searched (61 kept).
+
+**Tests.** `test/test_latency.py` (CPU: decoder, twin, sides, ray table, pose, matcher output, synthetic job), `test/test_graph.py` (event sharing).
+Replays for latency: `test/play_pair.py --clock-file` (the nodes run on the system clock plus the player's offset, `RELLOC_CLOCK_FILE`,
+instead of a 200-Hz /clock topic), `--stamp-log` (when each image set was published), `--ghost id=..,dump=..` (a recorded drone's
+packets, written by a node with `RELLOC_TX_DUMP=file`, with its calibration and a heartbeat without locks: one live node beside the
+VIO then sees the other drones without their work on the same board). Harness and results: relloc2 review24/latency.
 
 ## The 6-DoF output
 
@@ -358,11 +486,13 @@ live/                 new code: sender.py (relloc2's sender_lean.py as a class, 
                       estimate + nearest first), six.py, vio.py (pose at the image instant), calib.py (flight folder, calibration datagram), lens.py,
                       transport.py (between the drones: ROS 2 or UDP), pipe.py + cworker.py + pipe_cuda.py (the pipelined receiver),
                       xfeat_dla.py (XFeat's backbone on one or both DLA cores)
+                      xfeat_proc.py (the image stage in its own process: RELLOC_XFEAT_PROC)
 core/                 relloc2 modules, byte-identical copies (md5 below): the evaluated receiver, lock rule, codec
 third_party/          XFeat + LighterGlue (verlab/accelerated_features e92685f, Apache-2.0: modules and weights unchanged)
 config/relloc.env     the flags
 scripts/              run_relloc.sh, build_xfeat_engine.py, mps.sh (the CUDA MPS server)
-test/                 test_units.py, test_sender_parity.py, test_ros2_transport.py, test_nearest.py, play_pair.py (replay of recordings for the node)
+test/                 test_units.py, test_sender_parity.py, test_ros2_transport.py, test_nearest.py, play_pair.py (replay of recordings for the node),
+                      test_xfeat_proc.py + fake_xfeat_helper.py (the helper process's protocol and failure handling with a stand-in helper, CPU only)
 ```
 
 `core/` = relloc2's `orin_pkg/` (and `rule15.py`) of 2026-10-21, md5 (first 12 digits): `lg_trt.py` e28ac6ce6d5f, `lggraph.py`
@@ -371,7 +501,11 @@ test/                 test_units.py, test_sender_parity.py, test_ros2_transport.
 `data/xfeat_b4_800x1280.onnx` 3c7e56cbba02. `data/desc_pca_tumvi.npz` is the PCA basis of the descriptors, `data/xfeat_b4_800x1280.onnx`
 the XFeat backbone for TensorRT, `data/xfeat_b2_800x1280.onnx` (560bd6e8da35, new) the same backbone for two images (the DLA pair),
 `data/xfeat_b4_int8.calib` (b44462c27a28, new) the INT8 scales of the DLA engines (TensorRT 10.3 entropy calibration on recorded drone
-frames, the cache of relloc2 review24 GL A2; the batch-2 and batch-4 exports name their tensors alike).
+frames, the cache of relloc2 review24 GL A2; the batch-2 and batch-4 exports name their tensors alike). `data/xfeat_b2n_800x1280.onnx`
+(d0da570848ea, new 1 Dec 2026) and `data/xfeat_b4n_800x1280.onnx` (9d7f9b071484, new) are the two graphs cut after the image
+normalisation (ReduceMean + InstanceNormalization removed, input `img_norm`; every tensor after it keeps its name), and
+`data/xfeat_b4n_int8.calib` (f4cb73c44513, new) is the calibration file plus one line, the scale of `img_norm` (that of the tensor it
+replaces): the DLA engines are built from these (section "GPU sharing and the receiver").
 
 What the live code does differently from relloc2's evaluated replay:
 

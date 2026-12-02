@@ -3,7 +3,7 @@
 One Graph per drone, in the receiver thread. It knows what reached this drone: its own locks (node15, mirrored as edges), the other
 drones' heartbeats (their edges), and, on an ad-hoc network, the signal of each drone heard.
 
-  heartbeat   10 Hz on the control topic, and at once (>= 50 ms apart) when an own edge is made, refreshed or dropped: drone, VIO epoch,
+  heartbeat   10 Hz on the control topic, and at once (>= 50 ms apart; no spacing with Cfg.event) when an own edge is made, refreshed or dropped: drone, VIO epoch,
               session, position in its own VIO world, its radio MAC, its live edges (peer, peer epoch, lock id, 4-DoF X, ages of
               making and last refresh, yaw sigma, checked), the lock ids it dropped in the last 2 s, its searches and updates.
   edges       a lock is an edge, used at once by every drone that hears it (no waiting state, no reverse-lock confirmation); one lock
@@ -60,7 +60,7 @@ class Cfg:
         self.rank = 'id'; self.path = 'sum'; self.loop_m = 0.25; self.loop_deg = 2.0; self.hyst_db = 3.0; self.thr_dbm = -80.0
         self.ttl = 10.0; self.top = 4; self.n_search = 2; self.n_update = 2; self.hb_hz = 10.0; self.hb_gap = 0.05; self.hb_live = 1.0
         self.sigma0 = 0.03; self.drift = 0.0025; self.sy_ref = 0.05; self.drop_list_s = 2.0; self.tau_sig = 1.0; self.radio_if = ''
-        self.pair_m = 0.20; self.pair_deg = 2.0
+        self.pair_m = 0.20; self.pair_deg = 2.0; self.event = False   # event: step at once on a lock / a heartbeat with changed edges
         for k, v in kw.items():
             if not hasattr(self, k): raise AttributeError(k)
             setattr(self, k, v)
@@ -158,7 +158,7 @@ class Graph:
         self.mac = rssi.mac if rssi is not None else b'\0' * 6
         self.heard = {}; self.top = []; self.S = []; self.U = []; self.own = {}; self.ownkey = {}; self.lid = 0
         self.black = {}; self.dropped = {}; self.pos = (0.0, 0.0, 0.0); self.epoch = 0; self.out = {}; self.wants = None
-        self.t_hb = -INF; self.hb_now = False; self.cnt = collections.Counter(); self.last = {}; self.pmemo = {}
+        self.t_hb = -INF; self.hb_now = False; self.cnt = collections.Counter(); self.last = {}; self.pmemo = {}; self.dirty = False
 
     # ---------------- own edges: a mirror of node15's locks
     def sync_own(self, t):
@@ -221,6 +221,8 @@ class Graph:
             chk = e['checked'] or (old is not None and eid in old['edges'] and old['edges'][eid].checked)
             E[eid] = Edge(x, e['peer'], e['X'], t - e['age_made'], t - e['age_ref'], e['sy'], eid, chk, h['epoch'], e['pep'])
         for lid in h['dropped']: self.black.setdefault((x, lid), t)
+        if old is None or old['epoch'] != h['epoch'] or old['session'] != h['session'] or {k: e.X for k, e in E.items()} != {k: e.X for k, e in old['edges'].items()}:
+            self.dirty = True   # a lock made, refreshed or gone: the node steps at once (event mode)
         self.heard[x] = {'t': t, 'epoch': h['epoch'], 'session': h['session'], 'pos': h['pos'], 'mac': h['mac'], 'edges': E, 'S': h['S'], 'U': h['U']}
         return h
 
@@ -333,7 +335,7 @@ class Graph:
 
     def step(self, t, pos, epoch):
         """once per receiver pass: own edges, loops, jobs, outputs. Returns (heartbeat datagram or None, wants or None, outputs changed)."""
-        c = self.c; self.pos = tuple(float(v) for v in pos); self.epoch = int(epoch)
+        c = self.c; self.pos = tuple(float(v) for v in pos); self.epoch = int(epoch); self.dirty = False
         for lid in [l for l, t0 in self.dropped.items() if t - t0 > c.drop_list_s]: del self.dropped[lid]
         self.sync_own(t); self.check_pairs(t); self.check_loops(t)
         top, cand, score = self.ranking(t); P = self.paths(t); G = set(P) | {self.me}
@@ -359,7 +361,7 @@ class Graph:
         for y in [y for y in self.last if y not in out]: del self.last[y]; changed.append(y)
         self.out = out
         hb = None
-        if (t - self.t_hb >= 1.0 / c.hb_hz) or (self.hb_now and t - self.t_hb >= c.hb_gap):
+        if (t - self.t_hb >= 1.0 / c.hb_hz) or (self.hb_now and (c.event or t - self.t_hb >= c.hb_gap)):
             hb = self.heartbeat(t); self.t_hb = t; self.hb_now = False
         return hb, w_out, changed
 

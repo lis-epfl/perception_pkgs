@@ -83,7 +83,7 @@ class Codec:
         return self.decode(buf, n_cams, reconstruct=False)
 
     def dequant_desc_torch(self, q, step, torch, dev='cuda'):
-        if not hasattr(self, '_Bt'): self._Bt = torch.from_numpy(self.B).to(dev); self._mut = torch.from_numpy(self.mu).to(dev)
+        if not hasattr(self, '_Bt'): self._mut = torch.from_numpy(self.mu).to(dev); self._Bt = torch.from_numpy(self.B).to(dev)   # _Bt last: its presence means both exist (several threads build sides)
         qt = torch.from_numpy(q).to(dev).float(); st = torch.from_numpy(self.step_float(step)).to(dev)
         return ((qt * st[:, None]) @ self._Bt + self._mut).half()
 
@@ -265,6 +265,56 @@ class Codec:
             if reconstruct: d['desc'] = ((q.astype(np.float32) * step_value(step)[:, None]) @ self.B + self.mu).astype(np.float16)
             else: d.update(q=q, step=step)
             cams.append(d)
+        missing = [(c, k) for c in nck_of for k in range(nck_of[c]) if (c, k) not in seen]
+        return {'hdr': hdr, 'cams': cams, 'missing': missing}
+
+    def twin_v3(self, dgrams, cams):
+        """what decode_v3 returns for the datagrams encode_v3 just made from `cams`, computed from `cams` with this codec's own quantisers
+        (no bit unpacking): whole-pixel keypoints, the 4-bit codes, the step codes, the depths through the 32-bit word. For the sender's
+        own solve side (review24/latency, RELLOC_FAST_SIDE; RELLOC_FAST_SIDE_CHECK compares it with decode_v3 on every keyframe)."""
+        out = []
+        for cm in cams:
+            kp = np.asarray(cm['kpts']); n = len(kp); dep = np.asarray(cm['depth'], np.float64); n3 = int(np.isfinite(dep).sum())
+            u = np.round(kp[:, 0]).astype(np.uint64) if n else np.zeros(0, np.uint64); v = np.round(kp[:, 1]).astype(np.uint64) if n else np.zeros(0, np.uint64)
+            st = np.asarray(cm['step']); step = step_code(st) if st.dtype != np.uint8 else st.astype(np.uint8)
+            d3 = self._unword(self._word(u[:n3], v[:n3], dep[:n3]))[2]; d_ = np.full(n, np.nan, np.float32); d_[:n3] = d3
+            out.append({'kpts': np.stack([u.astype(np.float32), v.astype(np.float32)], 1) if n else np.zeros((0, 2), np.float32), 'depth': d_, 'idx': np.arange(n),
+                        'q': np.asarray(cm['q'], np.int8).copy() if n else np.zeros((0, self.D), np.int8), 'step': step.copy() if n else np.zeros(0, np.uint8)})
+        return {'hdr': Codec.keyframe_header(dgrams[0]), 'cams': out, 'missing': []}
+
+    def decode_v3_fast(self, dgrams):
+        """decode_v3(dgrams, reconstruct=False) with the array work done once per camera instead of once per datagram: the chunk bodies are
+        joined per camera and the same operations run on the joined arrays, rows put in decode_v3's final order (3-D rows of every chunk,
+        then the others). Review24/latency (RELLOC_FAST_DEC; RELLOC_FAST_DEC_CHECK compares every keyframe with decode_v3)."""
+        hdr = None; per = {}; seen = set(); nck_of = {}
+        for g in dgrams:
+            drone, kf, cam, ck, nck, has = self.peek(g)
+            if cam in (Codec.VOTE_CAM, Codec.EST_CAM): continue
+            o = HC3.size; seen.add((cam, ck)); nck_of[cam] = nck
+            if has:
+                if hdr is None: hdr = self.keyframe_header(g)
+                o += HK3.size
+            n, n3, first = CB3.unpack_from(g, o); o += CB3.size
+            b = o + 4 * n3; c_ = b + (n - n3) * self.pix_bytes; d_ = c_ + n * self.D // 2; e_ = d_ + n
+            assert e_ == len(g), (e_, len(g))
+            per.setdefault(cam, []).append((first, n, n3, g[o:b], g[b:c_], g[c_:d_], g[d_:e_]))
+        ncam = hdr['ncam'] if hdr is not None else (max(per) + 1 if per else 0); cams = []
+        for c in range(ncam):
+            parts = sorted(per.get(c, []), key=lambda x: x[0])
+            if not parts: cams.append({'kpts': np.zeros((0, 2), np.float32), 'q': np.zeros((0, self.D), np.int8), 'step': np.zeros(0, np.uint8), 'depth': np.zeros(0, np.float32), 'idx': np.zeros(0, int)}); continue
+            N = sum(x[1] for x in parts); N3 = sum(x[2] for x in parts)
+            w3 = np.frombuffer(b''.join(x[3] for x in parts), np.uint32); pix = np.frombuffer(b''.join(x[4] for x in parts), np.uint8).reshape(N - N3, self.pix_bytes).astype(np.uint64)
+            packed = np.frombuffer(b''.join(x[5] for x in parts), np.uint8).reshape(N, self.D // 2); step = np.frombuffer(b''.join(x[6] for x in parts), np.uint8)
+            u3, v3, d3 = self._unword(w3); w = np.zeros(N - N3, np.uint64)
+            for b in range(self.pix_bytes): w |= pix[:, b] << np.uint64(8 * b)
+            u2 = (w >> np.uint64(self.bv)).astype(np.float32); v2 = (w & np.uint64((1 << self.bv) - 1)).astype(np.float32)
+            lo = (packed & 0x0F).astype(np.int8); hi = (packed >> 4).astype(np.int8); lo[lo > 7] -= 16; hi[hi > 7] -= 16
+            q = np.empty((N, self.D), np.int8); q[:, 0::2] = lo; q[:, 1::2] = hi
+            r0 = np.concatenate([[0], np.cumsum([x[1] for x in parts])]).astype(int)   # row offsets of the chunks in the joined arrays
+            perm = np.concatenate([np.arange(r0[k], r0[k] + x[2]) for k, x in enumerate(parts)] + [np.arange(r0[k] + x[2], r0[k] + x[1]) for k, x in enumerate(parts)])
+            idx = np.concatenate([np.arange(x[0], x[0] + x[1]) for x in parts])[perm]
+            dep = np.full(N, np.nan, np.float32); dep[:N3] = d3
+            cams.append({'kpts': np.concatenate([np.stack([u3, v3], 1), np.stack([u2, v2], 1)]).astype(np.float32), 'depth': dep, 'idx': idx, 'q': q[perm], 'step': step[perm]})
         missing = [(c, k) for c in nck_of for k in range(nck_of[c]) if (c, k) not in seen]
         return {'hdr': hdr, 'cams': cams, 'missing': missing}
 

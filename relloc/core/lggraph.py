@@ -4,6 +4,14 @@ Usage: G=LGGraph(xf); IDX,CONF=G.match_many(pairs,min_conf) with pairs = list of
 Env LG_GRAPH=0 disables capture (same static forward, eager); LG_HALF=1 runs the whole matcher in fp16 (weights and activations)."""
 import os, numpy as np, torch
 from kornia.feature.lightglue import normalize_keypoints, filter_matches
+FAST_OUT=os.environ.get('LG_FAST_OUT','0')=='1'; FAST_OUT_CHECK=os.environ.get('LG_FAST_OUT_CHECK','0')=='1'; CHK={'n':0,'diff':0}
+def out_fast(m0c,ms0c):
+    """per pair the matches (n,2) int64 and their confidences float32 from the host copies of filter_matches' m0 (B,M) and scores (B,M):
+    the rows the per-pair device loop of match_many builds (review24/latency, LG_FAST_OUT; test/test_latency.py)."""
+    out=[]; conf=[]
+    for k in range(len(m0c)):
+        valid=m0c[k]>-1; out.append(np.stack([np.where(valid)[0],m0c[k][valid]],-1)); conf.append(ms0c[k][valid])
+    return out,conf
 class LGGraph:
     def __init__(self,xf,use_graph=None,half=None):
         if xf.lighterglue is None:
@@ -79,6 +87,13 @@ class LGGraph:
         sc=self.scores(k0,k1,d0,d1,s0,s1)
         with torch.inference_mode(): m0,m1,ms0,ms1=filter_matches(sc.float(),min_conf)
         out=[]; conf=[]
+        if FAST_OUT:   # review24/latency (LG_FAST_OUT=1): the matches of every pair in two device-to-host copies, the selection on the host (the same numbers)
+            out,conf=out_fast(m0.cpu().numpy(),ms0.float().cpu().numpy())
+            if FAST_OUT_CHECK:
+                for k in range(len(pairs)):
+                    valid=m0[k]>-1; i0=torch.where(valid)[0]; i1=m0[k][valid]; a=torch.stack([i0,i1],-1).cpu().numpy(); b=ms0[k][valid].float().cpu().numpy()
+                    CHK['n']+=1; CHK['diff']+=int(not (np.array_equal(a,out[k]) and a.dtype==out[k].dtype and a.shape==out[k].shape and np.array_equal(b,conf[k]) and b.dtype==conf[k].dtype))
+            return (out,conf) if return_conf else out
         for k in range(len(pairs)):
             valid=m0[k]>-1; i0=torch.where(valid)[0]; i1=m0[k][valid]
             out.append(torch.stack([i0,i1],-1).cpu().numpy()); conf.append(ms0[k][valid].float().cpu().numpy())
