@@ -65,7 +65,9 @@ class VioBuffer:
         with self.lock:
             if len(self.t) < 2 or t < self.t[0] or t > self.t[-1]: return None
             if self.bias_at_pose:   # the interval that ENDS at the first pose at or after t: the one an on-time caller gets when that pose
-                j = max(min(bisect.bisect_left(self.t, t) - 1, len(self.t) - 2), 0)   # is the newest (also when t equals its stamp)
+                j = bisect.bisect_left(self.t, t) - 1                                 # is the newest (also when t equals its stamp)
+                if j < 0: return None   # t is the stamp of the oldest pose: an on-time caller had that pose alone, and no answer
+                j = min(j, len(self.t) - 2)
             else: j = bisect.bisect_right(self.t, t) - 1; j = min(j, len(self.t) - 2)
             a, b = j, j + 1; ta, tb = self.t[a], self.t[b]
             if tb - ta > self.max_dt: return None

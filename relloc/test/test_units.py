@@ -136,4 +136,34 @@ torch.manual_seed(0); x_ = (torch.rand(2, 1, 40, 64) * 255).round(); y_ = XFeatD
 check('normalise (in front of the engines without TensorRT\'s normalisation) = InstanceNorm in double precision, rounded to half precision',
       y_.dtype == torch.float32 and bool((y_ == z_.half().float()).all()), f'{float((y_.double() - z_).abs().max()):.1e} from the unrounded value')
 
+# RELLOC_FAST: on by default since 2 Dec 2026; each setting of the set can still be given on its own
+import subprocess, json, collections
+def fast_env(**kv):
+    env = {k: v for k, v in os.environ.items() if not (k.startswith('RELLOC_') or k.startswith('LG_'))}; env.update(kv)
+    code = "import os, json, relloc_node as RN; RN.fast_defaults(); print(json.dumps([RN.fast_on()] + [os.environ.get(k) for k, _ in RN.FAST_SET]))"
+    r_ = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True, env=env, cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    return json.loads(r_.stdout.strip().split('\n')[-1])
+ON = [True] + [v for _, v in RN.FAST_SET]; keys = [k for k, _ in RN.FAST_SET]
+one = fast_env(RELLOC_INTAKE='0', RELLOC_C_WARM='3'); want = list(ON); want[1 + keys.index('RELLOC_INTAKE')] = '0'; want[1 + keys.index('RELLOC_C_WARM')] = '3'
+rf = [fast_env() == ON, fast_env(RELLOC_FAST='') == ON, fast_env(RELLOC_FAST='1') == ON, fast_env(RELLOC_FAST='0') == [False] + [None] * len(keys), one == want]
+check('RELLOC_FAST: on when unset, empty or 1 (every setting of the set); 0 = none of them; a single setting can still be given', all(rf), rf)
+
+# the intake thread's pass: a handler that raises on every message of one input costs those messages only
+class _H:
+    def __init__(self, msgs): self.m = list(msgs)
+    def __enter__(self): return self
+    def __exit__(self, *a): return False
+    def take_message(self, mt, raw): return (self.m.pop(0), None) if self.m else None
+class _S:
+    def __init__(self, msgs): self.handle = _H(msgs); self.msg_type = None
+def _bad(m): raise ValueError('cannot read this message')
+got = []; st_ = collections.Counter(); logs = []
+inputs = [(_S(range(200)), _bad), (_S(range(50)), lambda m: got.append(('pose', m))), (_S(range(700)), lambda m: got.append(('image', m)))]
+RN.intake_drain(inputs, st_, lambda *a, **k: logs.append((a, k)))
+n1 = collections.Counter(k for k, _ in got); first_pass = (n1['pose'], n1['image'], st_['intake'], st_['intake_err'], len(logs))
+RN.intake_drain(inputs, st_, lambda *a, **k: logs.append((a, k)))
+n2 = collections.Counter(k for k, _ in got)
+check('intake: an input whose every message fails does not starve the others (50 poses and 512 of 700 images in the first pass, the rest in the next; '
+      'errors counted, five logged)', first_pass == (50, 512, 762, 200, 5) and n2['image'] == 700 and [m for k, m in got if k == 'pose'] == list(range(50)), first_pass)
+
 print('ALL PASSED' if not FAIL else f'FAILED: {FAIL}'); sys.exit(1 if FAIL else 0)

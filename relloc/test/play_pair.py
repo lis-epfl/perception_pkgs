@@ -29,9 +29,10 @@ ap.add_argument('--rate', type=float, default=1.0); ap.add_argument('--pose-late
 ap.add_argument('--imu-stamp', default='payload', choices=['payload', 'log']); ap.add_argument('--imu-topic', default='/fmu/out/sensor_combined')
 ap.add_argument('--cams', default=','.join(f'/oak_ffc_4p_driver_node/CAM_{x}/compressed' for x in 'ABCD'))
 # latency tests (review24/latency): --stamp-log FILE writes, per drone and published image set, its header stamp and the system time
-# camera 0's image was handed to the publisher; --ghost id=6,dump=FILE[,domain=82][,delay=S] plays a recorded drone's packets (the node's
-# RELLOC_TX_DUMP file) on the graph-mode topics at their recorded send times + delay, with its calibration (1 Hz) and a heartbeat without
-# locks (10 Hz): a drone that sends and never answers.
+# camera 0's image was handed to the publisher; --ghost id=6,dump=FILE[,domain=82][,delay=S][,mode=pair] plays a recorded drone's packets
+# (the node's RELLOC_TX_DUMP file) at their recorded send times + delay: a drone that sends and never answers. On the graph-mode topics
+# with its calibration (1 Hz) and a heartbeat without locks (10 Hz); or, mode=pair, for nodes in pair mode (RELLOC_GRAPH=0): calibration
+# and keyframes on the one topic /relloc/dg/d<id>, no heartbeat and no estimate message (the listening node's lock stays unconfirmed).
 ap.add_argument('--stamp-log', default=''); ap.add_argument('--ghost', action='append', default=[])
 # --clock-file FILE: at the first event, write (data time - system time) there: nodes started with RELLOC_CLOCK_FILE=FILE then run on the
 # system clock + that offset (as in flight: no /clock steps); /clock is then published at 20 Hz only (--clock-hz)
@@ -69,7 +70,7 @@ if A.ghost:
                 else: recs.append(r)
         assert cal is not None and recs, f"ghost dump {kv['dump']}: no calibration record or no keyframe"
         assert int(cal.get('id', kv['id'])) == int(kv['id']), f"ghost id={kv['id']} but the dump is drone {cal.get('id')}'s"
-        GH.append({'id': int(kv['id']), 'domain': int(kv.get('domain', 82)), 'delay': float(kv.get('delay', 0.0)), 'cal': cal, 'recs': recs, 'pos': (0.0, 0.0, 0.0), 'epoch': 0, 'n': 0})
+        GH.append({'id': int(kv['id']), 'domain': int(kv.get('domain', 82)), 'delay': float(kv.get('delay', 0.0)), 'cal': cal, 'recs': recs, 'pos': (0.0, 0.0, 0.0), 'epoch': 0, 'n': 0, 'pair': kv.get('mode', 'graph') == 'pair'})
 
 def ghost_events(k, g):
     for r in g['recs']: yield (r['t_sent'] + g['delay'], 3, k, 'kf', r)
@@ -78,13 +79,16 @@ rclpy.init(); node = rclpy.create_node('relloc_play')
 for g in GH:
     ctx = rclpy.Context(); rclpy.init(context=ctx, domain_id=g['domain']); g['ctx'] = ctx; gn = rclpy.create_node(f"relloc_ghost_{g['id']}", context=ctx, use_global_arguments=False, enable_rosout=False, start_parameter_services=False); g['node'] = gn
     gq = QoSProfile(reliability=ReliabilityPolicy.BEST_EFFORT, history=HistoryPolicy.KEEP_LAST, depth=128)
-    g['ctl'] = gn.create_publisher(UInt8MultiArray, f"/relloc/ctl/d{g['id']}", gq); g['kf4'] = gn.create_publisher(UInt8MultiArray, f"/relloc/kf4/d{g['id']}", gq)
-    g['kf1'] = gn.create_publisher(UInt8MultiArray, f"/relloc/kf1/d{g['id']}", gq); g['msg'] = UInt8MultiArray(); g['t_hb'] = -1e18; g['t_cal'] = -1e18
+    g['msg'] = UInt8MultiArray(); g['t_hb'] = -1e18; g['t_cal'] = -1e18
+    if g['pair']: g['ctl'] = g['kf4'] = g['kf1'] = gn.create_publisher(UInt8MultiArray, f"/relloc/dg/d{g['id']}", gq)   # pair mode: one topic for everything
+    else:
+        g['ctl'] = gn.create_publisher(UInt8MultiArray, f"/relloc/ctl/d{g['id']}", gq); g['kf4'] = gn.create_publisher(UInt8MultiArray, f"/relloc/kf4/d{g['id']}", gq)
+        g['kf1'] = gn.create_publisher(UInt8MultiArray, f"/relloc/kf1/d{g['id']}", gq)
 def ghost_tick(t):
     for g in GH:
         m = g['msg']
         if t - g['t_cal'] >= 1.0: m.data = array.array('B', g['cal']['cal']); g['ctl'].publish(m); g['t_cal'] = t
-        if t - g['t_hb'] >= 0.1:
+        if not g['pair'] and t - g['t_hb'] >= 0.1:
             m.data = array.array('B', GRM.encode_hb(g['id'], g['epoch'], g['cal']['session'], t, g['pos'], b'\0' * 6, [], [], [], [])); g['ctl'].publish(m); g['t_hb'] = t
 SLOG = []
 q = QoSProfile(reliability=ReliabilityPolicy.RELIABLE, history=HistoryPolicy.KEEP_LAST, depth=20)
@@ -112,7 +116,7 @@ for ev in heapq.merge(*streams, key=lambda e: (e[0], e[1])):
     if GH: ghost_tick(t)
     if ev[1] == 3:   # a ghost's keyframe: its datagrams on the 4-Hz topic, every 4th keyframe on the 1-Hz topic too (as transport.send_kf)
         g = GH[k]; r = ev[4]; m = g['msg']
-        for pub in ((g['kf4'], g['kf1']) if r['k'] % 4 == 0 else (g['kf4'],)):
+        for pub in ((g['kf4'],) if g['pair'] else (g['kf4'], g['kf1']) if r['k'] % 4 == 0 else (g['kf4'],)):
             for dgm in r['dg']: m.data = array.array('B', dgm); pub.publish(m)
         g['pos'] = tuple(float(v) for v in r['pose'][3:6]); g['epoch'] = int(r['epoch']); g['n'] += 1; continue
     if ev[1] == 0:

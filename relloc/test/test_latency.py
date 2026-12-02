@@ -93,6 +93,15 @@ def main():
     common = [i for i in a1 if i in c1 and a1[i][2] == c1[i][2]]   # same epoch at both asking times
     check(f'pose: across a VIO restart the bias history stays with its poses ({len(common)} keyframes compared)',
           len(common) > 60 and all(np.array_equal(a1[i][0], c1[i][0]) and np.array_equal(a1[i][1], c1[i][1]) for i in common))
+    def first(flag, npose):
+        """the pose at the stamp of the buffer's FIRST pose, asked when npose poses have arrived"""
+        vb = VIO.VioBuffer(bias_at_pose=flag); gi = 0
+        for tp, qq, pp in poses[:npose]:
+            while gi < len(gy) and gy[gi][0] <= tp + 0.03: vb.add_gyro(*gy[gi]); gi += 1
+            vb.add(tp, qq, pp)
+        return vb.pose(poses[0][0])
+    r = [first(True, n) is None for n in (1, 2, 3, 4)]
+    check('pose: an instant on the stamp of the first pose after a VIO start has no answer, asked on time or 1-3 poses late', all(r), r)
     # out: the matcher's results taken in two copies
     try:
         import lggraph as LGG

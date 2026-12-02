@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """relloc live node: cross-drone relative localization (relloc2 "General Route") on one drone, beside its VIO.
 
-What it does, per drone (one process; the three main threads, and with RELLOC_FAST a prep and an intake thread, README "Latency"):
+What it does, per drone (one process; the three main threads, and with the fast setting (RELLOC_FAST, on by default) a prep and an intake
+thread, README "Latency"):
   sender     every 0.2 s: the four images of one instant + the VIO pose at that instant -> XFeat (3000 keypoints per image) -> rays
              (KB4 + lens terms) -> triangulation against the drone's own past keyframes -> v3 packet (about 43 kB in 36 datagrams) -> transport.
              Every keyframe from the first VIO pose is processed (the first keyframes sent have triangulation partners from the ground
@@ -42,14 +43,20 @@ def _id_default():
 
 FAST_SET = (('RELLOC_C_WARM', '6'), ('RELLOC_EVENT_SHARE', '1'), ('RELLOC_POSE_LATE', '1'), ('RELLOC_PREP', '1'), ('RELLOC_FAST_SIDE', '1'), ('RELLOC_RAY_LUT', '1'),
             ('RELLOC_OWN_EARLY', '1'), ('LG_FAST_OUT', '1'), ('RELLOC_FAST_DEC', '1'), ('RELLOC_IMU_RAW', '1'), ('RELLOC_INTAKE', '1'), ('RELLOC_EVENT_LOOP', '1'))
+def fast_on():
+    """RELLOC_FAST: the low-latency settings as one switch. ON BY DEFAULT since 2 Dec 2026 (unset or empty = on); RELLOC_FAST=0 turns the
+    whole set off (the node then works in the order it had up to 5ecf991)."""
+    return (os.environ.get('RELLOC_FAST') or '1').strip() != '0'
+
+
 def fast_defaults():
-    """RELLOC_FAST=1: the low-latency settings of relloc2 review24/latency in one switch (README "Latency"). They move work in time or build
-    the same numbers another way (the built numbers are compared value for value on the Orin by the *_CHECK switches). Two of them change
-    WHEN something is computed in a way a number can see: RELLOC_POSE_LATE asks for the keyframe's VIO pose after XFeat (the answer is made
-    independent of the asking time: vio.VioBuffer bias_at_pose) and RELLOC_C_WARM makes the first solves use the scoring kernel every
-    later solve uses. Each can still be set on its own (e.g. RELLOC_INTAKE=0). Called before the settings are read and before the modules
-    that read theirs at import."""
-    if os.environ.get('RELLOC_FAST', '0') == '1':
+    """RELLOC_FAST (on by default, see fast_on): the low-latency settings of relloc2 review24/latency in one switch (README "Latency"). They
+    move work in time or build the same numbers another way (the built numbers are compared value for value on the Orin by the *_CHECK
+    switches). Two of them change WHEN something is computed in a way a number can see: RELLOC_POSE_LATE asks for the keyframe's VIO pose
+    after XFeat (the answer is made independent of the asking time: vio.VioBuffer bias_at_pose) and RELLOC_C_WARM makes the first solves
+    use the scoring kernel every later solve uses. Each can still be set on its own (e.g. RELLOC_INTAKE=0). Called before the settings
+    are read and before the modules that read theirs at import."""
+    if fast_on():
         for k, v in FAST_SET: os.environ.setdefault(k, v)
 
 
@@ -101,6 +108,23 @@ def config():
     if not 1 <= c['nflight'] <= 8: raise SystemExit(f"RELLOC_NFLIGHT {c['nflight']}: requests in flight in the pipelined receiver, 1-8")
     if c['rx_sprio'] > 0: raise SystemExit(f"RELLOC_RX_STREAM_PRIO {c['rx_sprio']}: a CUDA stream priority, 0 (lowest) or negative (higher)")
     return c
+
+
+def intake_drain(inputs, st, log, limit=512):
+    """one pass of the intake thread (RELLOC_INTAKE): every pending message of every input subscription to its handler, the subscriptions
+    in their order (the gyro first, then the pose, then the cameras). At most `limit` messages per subscription and pass: what arrives
+    meanwhile waits for the next pass. A handler that raises costs that ONE message (counted in st['intake_err'], the first five
+    logged): the other messages and the other inputs are still served. (Before 2 Dec 2026 it ended the pass, so an input whose every
+    message failed starved the inputs after it.)"""
+    for s_, h in inputs:
+        for _ in range(limit):
+            with s_.handle: r = s_.handle.take_message(s_.msg_type, True)
+            if r is None: break
+            st['intake'] += 1
+            try: h(r[0])
+            except Exception as ex:
+                st['intake_err'] += 1
+                if st['intake_err'] <= 5: log('error', where='intake_msg', err=repr(ex))
 
 
 def xf_own_process(engine):
@@ -174,7 +198,7 @@ def main():
                'keyframes_hz': C['kf_hz'], 'nearest_first': {'on': C['nearest'], 'min_inliers': C['near_inl']},
                'receiver': ({'pipelined': True, 'in_flight': C['nflight'], 'c_stage': 'worker process' if C['cproc'] else 'thread', 'stream_priority': C['rx_sprio']}
                             if C['pipe'] else {'pipelined': False}), 'sched_block': C['sched_block'], 'mps': mps_state(), 'cpus': sorted(os.sched_getaffinity(0))}
-    summary['latency'] = {'fast': E('RELLOC_FAST', '0') == '1', **{k.replace('RELLOC_', '').lower(): E(k, '0') for k, _ in FAST_SET}}   # README "Latency"
+    summary['latency'] = {'fast': fast_on(), **{k.replace('RELLOC_', '').lower(): E(k, '0') for k, _ in FAST_SET}}   # README "Latency"
     print('[relloc] ' + json.dumps(summary), flush=True)
     if C['transport'] == 'udp' and any(h == '255.255.255.255' or h.endswith('.255') for h, _ in dest):
         print('[relloc] WARNING: broadcast destination: on Wi-Fi broadcast frames go at the basic rate without retries; ~1.7 Mbit/s per drone may not fit. Prefer RELLOC_DEST=<peer>:<port>,...', flush=True)
@@ -414,7 +438,11 @@ def main():
             _gc_t = _GC_t(None, None, context=ros_in.context); _w_t = _rclpy_t.WaitSet(0, 1, 0, 0, 0, 0, ros_in.context.handle)
             with _gc_t.handle, ros_in.context.handle: _w_t.clear_entities(); _w_t.add_guard_condition(_gc_t.handle); _w_t.wait(0)
         except Exception as ex:
-            print(f'[relloc] WARNING: RELLOC_INTAKE=1 but no wait set in this rclpy ({ex!r}): the inputs stay on the executor', flush=True); log('error', where='intake_setup', err=repr(ex)); ros_in = None
+            print(f'[relloc] WARNING: RELLOC_INTAKE=1 but no wait set in this rclpy ({ex!r}): the inputs stay on the executor', flush=True); log('error', where='intake_setup', err=repr(ex))
+            try:
+                if ros_in is not None: ros_in.destroy_node()   # no empty relloc_<id>_in left in the ROS graph
+            except Exception: pass
+            ros_in = None
     def sub_in(mt, topic, fn_msg, qos_, fn_raw=None, first=False):
         """an input subscription: fn_raw(serialized message) when given, else fn_msg(message). On the node's executor, or (RELLOC_INTAKE) on
         the intake thread, which always takes the serialized message."""
@@ -440,11 +468,7 @@ def main():
                     W.clear_entities()
                     for s_ in subs: W.add_subscription(s_.handle)
                     W.add_guard_condition(gc.handle); W.wait(100_000_000)
-                for s_, h in INTAKE:
-                    for _ in range(512):   # bounded: what arrives meanwhile waits for the next pass
-                        with s_.handle: r = s_.handle.take_message(s_.msg_type, True)
-                        if r is None: break
-                        st['intake'] += 1; h(r[0])
+                intake_drain(INTAKE, st, log)
             except Exception as ex:
                 if stop.is_set() or not ctx.ok(): break
                 st['intake_err'] += 1
@@ -788,7 +812,10 @@ def main():
         heartbeat changed the graph (RELLOC_EVENT_SHARE)."""
         if GR is not None and (t - T.get('graph', -1e9) >= 0.05 or GR.hb_now or (C['event'] and (GFORCE[0] or GR.dirty or t - GR.t_hb >= 1.0 / C['hb_hz']))):
             if C['event'] and (GFORCE[0] or GR.dirty): t = now()   # after the solves / heartbeats handled in this pass
-            GFORCE[0] = False; T['graph'] = t; hb, wants, changed = GR.step(t, OWNPOS[0], nd.own_epoch)
+            GFORCE[0] = False; T['graph'] = t
+            try: hb, wants, changed = GR.step(t, OWNPOS[0], nd.own_epoch)
+            except Exception:
+                GR.t_hb = max(GR.t_hb, t); raise   # a step that fails before its heartbeat is tried again at the next heartbeat time, not on every pass
             if hb is not None: tx.send([hb])
             if wants is not None: tx.set_wants(wants)
             for y in changed: publish_graph(y, t)

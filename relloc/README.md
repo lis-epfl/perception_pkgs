@@ -346,26 +346,32 @@ explain 8.11), with best-guess settings: the strategy study that was to choose t
     1.58 s after the first packet, 4.2 / 7.2 cm (p50 / p90) both ways, no wrong lock or solve, no withdrawal. Three drones: every drone
     knew both others within 2.2 s of take-off; the triangle checks passed.
 
-## Latency (RELLOC_FAST=1)
+## Latency (RELLOC_FAST, on by default)
 
-Off by default: with `RELLOC_FAST=0` the node computes the same numbers in the same order as before (it only keeps a few more counters
-and log fields). `RELLOC_FAST=1` turns on the settings below (relloc2 review24/latency, 30 Nov - 1 Dec 2026); each can also be set on
-its own, e.g. `RELLOC_FAST=1 RELLOC_INTAKE=0`. The start summary and `--check` print them (`latency`). Switch a fleet together: a
-receiver takes the other drone's sender delay to be its own (`_peer_time`), so one fast and one slow drone would misjudge each other's
-keyframe times by the difference (about 0.1 s).
+On by default since 2 Dec 2026 (until then it had to be asked for with `RELLOC_FAST=1`). `RELLOC_FAST=0` turns the whole set off: the
+node then computes the same numbers in the same order as it did up to 5ecf991. (It keeps a few more counters and log fields, and one
+change acts with every setting: when the node's clock steps back by more than 1 s, its periodic duties start over at once instead of
+waiting until the clock has caught up.) The settings below (relloc2 review24/latency, 30 Nov - 2 Dec 2026) can each be set on their
+own, e.g. `RELLOC_INTAKE=0`. The start summary and `--check` print them (`latency`). ALL DRONES OF A FLIGHT MUST RUN THE SAME SETTING,
+so update a fleet together: a receiver takes the other drone's sender delay to be its own (`_peer_time`), so one fast and one slow
+drone would misjudge each other's keyframe times by the difference (about 0.1 s).
 
 **What is measured.** From the image of the newest keyframe a lock uses to the moment every other drone has the transform through that
 lock (graph mode: its heartbeat arrived and their graph gave the transform). The exposure is the camera delay earlier (the June
 recordings stamp the arrival, 39-47 ms after the exposure). Also: how long after take-off every drone has the transform.
-| bench (Orin NX, GPU 612 MHz, both DLA cores, MPS; replays at real time) | 5ecf991 | `RELLOC_FAST=1` | runs |
+| bench (Orin NX, GPU 612 MHz, both DLA cores, MPS; replays at real time) | `RELLOC_FAST=0` (as 5ecf991) | default | runs |
 |---|---|---|---|
 | two nodes on one board (nxt3 + nxt6, s3) | 1250 ms [800-1324] | 381 ms [347-517] | 5 / 8 |
 | the same drones, session s2 | 878 ms | 419 ms | 2 / 2 |
 | one node beside the flight VIO + a recorded peer | 1009 ms [890-1127] | 312 ms [242-366] | 2 / 18 |
 | three drones, flight-like, per pair | 1492 ms [1381-1785] | 419 ms [268-550] | 6 / 12 pairs |
-| two nodes, pair mode (`RELLOC_GRAPH=0`) | 1058 ms | 488 ms | 1 / 1 |
+| two nodes, PAIR mode (`RELLOC_GRAPH=0`, the node's default): each drone's own lock of the other | 1234 ms [1139-1440] | 470 ms [385-553] | 3 / 3 (6 locks each) |
+| the same, whole flight | 1205 ms [1146-1264] | 497 ms [487-508] | 1 / 1 |
+| one node beside the flight VIO + a recorded peer, PAIR mode | 1129 ms (against a fast recorded peer) | 337 ms [322-340] | 1 / 3 |
 
-Median [min-max]. Every drone has the transform 0.75 s after take-off instead of 1.76 s (flight-like bench). Accuracy against the
+Median [min-max]. The first four rows are in graph mode (`RELLOC_GRAPH=1`); the pair-mode rows were measured on 2 Dec 2026 with the
+fast setting as the default (in pair mode the steady refresh age went from 603 ms [559-644] to 324 ms [298-351]). Every drone has
+the transform 0.75 s after take-off instead of 1.76 s (flight-like bench, graph mode). Accuracy against the
 motion capture is unchanged: no wrong lock in any run; first-lock error 3.8 / 6.7 cm (p50 / p90, 62 pairs) against 4.1 / 7.2 cm
 (30 pairs); held error 3.9 against 3.7 cm. The sender's packets are bit-identical to 5ecf991's. With `RELLOC_POSE_LATE=0` (the
 sender waits for the pose first, as before) the flight-like figure was 320 ms [309-555] against a peer in the images-first order.
@@ -402,7 +408,7 @@ call and counts the differences):
 | `RELLOC_FAST_DEC=1` | received packets decoded once per camera instead of once per datagram | check `RELLOC_FAST_DEC_CHECK=1` |
 | `LG_FAST_OUT=1` | the matcher's results in two device-to-host copies instead of about eighteen | check `LG_FAST_OUT_CHECK=1` |
 | `RELLOC_RAY_LUT=1` | the sender's pixel -> ray from the same table (11 ms less per keyframe) | check `RELLOC_RAY_LUT_CHECK=1` |
-| `RELLOC_POSE_LATE=1` | while the VIO publishes, the sender starts on the images at once and asks for the VIO pose after XFeat (`wait_ms` in the log is then the image wait only) | the pose no longer depends on the asking time (`VioBuffer(bias_at_pose=True)`: the interval that ends at the first pose at or after the keyframe, with the gyro bias as it was at that pose, which is what an on-time sender uses) |
+| `RELLOC_POSE_LATE=1` | while the VIO publishes, the sender starts on the images at once and asks for the VIO pose after XFeat (`wait_ms` in the log is then the image wait only) | the pose no longer depends on the asking time (`VioBuffer(bias_at_pose=True)`: the interval that ends at the first pose at or after the keyframe, with the gyro bias as it was at that pose, which is what an on-time sender uses; exact when the gyro samples up to the keyframe instant are in the buffer, which they are after XFeat, while an on-time sender may still lack the last ones. A keyframe exactly on the stamp of the first pose after a VIO start gets no pose, asked on time or late) |
 | `RELLOC_IMU_RAW=1` | the gyro read from the serialized PX4 message | the first 200 messages are compared with the deserialized ones; at the first difference the node warns and reads deserialized messages from then on |
 | `RELLOC_INTAKE=1` | images, IMU and VIO pose are taken by one thread from a wait set (as live/transport.py takes the datagrams) instead of by the rclpy executor; falls back to the executor when this rclpy has no such wait set | the same messages to the same handlers |
 
