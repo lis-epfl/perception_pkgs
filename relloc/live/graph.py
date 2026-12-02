@@ -5,7 +5,8 @@ drones' heartbeats (their edges), and, on an ad-hoc network, the signal of each 
 
   heartbeat   10 Hz on the control topic, and at once (>= 50 ms apart; no spacing with Cfg.event) when an own edge is made, refreshed or dropped: drone, VIO epoch,
               session, position in its own VIO world, its radio MAC, its live edges (peer, peer epoch, lock id, 4-DoF X, ages of
-              making and last refresh, yaw sigma, checked), the lock ids it dropped in the last 2 s, its searches and updates.
+              making and last refresh, yaw sigma, checked, inliers), the lock ids it dropped in the last 2 s, its searches and
+              updates. Version 2 since the inliers were added (2 Dec 2026): a drone on an older commit ignores it, and is ignored.
   edges       a lock is an edge, used at once by every drone that hears it (no waiting state, no reverse-lock confirmation); one lock
               serves both directions. An edge lives ttl (10 s) after its last refresh (a maintenance solve that agreed). An own edge
               that is not refreshed in time is dropped (node15.drop_lock: the pair searches again when its keyframes arrive).
@@ -18,23 +19,28 @@ drones' heartbeats (their edges), and, on an ad-hoc network, the signal of each 
               search = the drone's 4-Hz keyframes, update = its 1-Hz keyframes (transport.set_wants; the node's search and
               maintenance run on whatever arrives: an update of a member without an own lock is a 1-Hz search that may lock it).
   loops       checked after use: every triangle of live edges with an unchecked edge; residual at the three drones' positions
-              <= loop tolerance and <= 2 deg: its edges are checked; else the weakest edge (largest sigma) is dropped (an own one with
-              node15.drop_lock, another drone's blacklisted here).
+              <= loop tolerance and <= 2 deg: its edges are checked; else ONE edge is dropped (an own one with node15.drop_lock,
+              another drone's blacklisted here): the one with the largest q = the lock's yaw sigma / sqrt(its inliers), a checked
+              edge counting half (Cfg.drop 'q'; tested on 2 Dec 2026, relloc2 explain 8.12: recorded solves through the lock rule,
+              the maintenance and this class). The yaw sigma is the median of the lock's solves, the inliers the largest count
+              among them; an unknown yaw sigma counts as the reference 0.05; when an inlier count is unknown the three edges are
+              compared on the yaw sigma alone. Cfg.drop 'sigma' = the rule up to 23dc835 (the largest path sigma, below).
   two-way     my lock of B and B's own lock of me (from B's heartbeat) are compared at every change of either: within 20 cm / 2 deg
               at B's position (the pair protocol's test, rule15.est_agree) both edges are checked; a disagreement changes nothing. Graph
               mode runs node15 without the pair protocol: no estimate messages, the heartbeats carry the locks.
   paths       the transform to every drone in the graph, composed along: 'sum' least summed sigma (default), 'hops' fewest edges,
               'conf' the path whose worst edge is best.
-  sigma       sigma = 3 cm x clip(lock's median yaw sigma / 0.05, 0.5, 3) + 0.25 cm per second since the last refresh (assumed model).
+  sigma       of an edge on a PATH: 3 cm x clip(lock's median yaw sigma / 0.05, 0.5, 3) + 0.25 cm per second since the last refresh
+              (assumed model; no longer what a failed loop goes by).
 Best-guess settings (the strategy study was paused, 30 Nov): path 'sum', loop 25 cm / 2 deg (correct drone triangles: p99 10.9 cm /
 0.57 deg, graph study Table 3; margin for 10 s of unrefreshed drift), hysteresis 3 dB (heading alone moves the signal 3-6 dB), signal
 threshold -80 dBm (bench links at 2-6 m: -62 to -73 dBm)."""
 import math, heapq, struct, subprocess, threading, time, re, collections, os
 import numpy as np
 INF = float('inf')
-MAGIC = b'RH'; VER = 1
+MAGIC = b'RH'; VER = 2                     # 2: the edge record carries the inliers (35 B, was 33 B)
 HDR = struct.Struct('<2sBBBBIdfff6sB')     # magic, version, drone, VIO epoch (mod 256), flags, session, time, position x y z, MAC, edges
-EDG = struct.Struct('<BBHfffffffB')        # peer, peer epoch, lock id, yaw deg, x, y, z, age made, age refresh, yaw sigma, checked
+EDG = struct.Struct('<BBHfffffffBH')       # peer, peer epoch, lock id, yaw deg, x, y, z, age made, age refresh, yaw sigma, checked, inliers
 
 
 # ------------------------------------------------------------------ 4-DoF transforms X = (yaw_deg, x, y, z): p_A = Rz(yaw) p_B + t
@@ -61,15 +67,17 @@ class Cfg:
         self.ttl = 10.0; self.top = 4; self.n_search = 2; self.n_update = 2; self.hb_hz = 10.0; self.hb_gap = 0.05; self.hb_live = 1.0
         self.sigma0 = 0.03; self.drift = 0.0025; self.sy_ref = 0.05; self.drop_list_s = 2.0; self.tau_sig = 1.0; self.radio_if = ''
         self.pair_m = 0.20; self.pair_deg = 2.0; self.event = False   # event: step at once on a lock / a heartbeat with changed edges
+        self.drop = 'q'; self.chk_w = 0.5                             # the edge a failed loop drops: 'q' (see loops above) or 'sigma'
         for k, v in kw.items():
             if not hasattr(self, k): raise AttributeError(k)
             setattr(self, k, v)
 
 
 class Edge:
-    __slots__ = ('a', 'b', 'X', 'made', 'ref', 'sy', 'eid', 'checked', 'ea', 'eb')
-    def __init__(self, a, b, X, made, ref, sy, eid, checked, ea, eb):
+    __slots__ = ('a', 'b', 'X', 'made', 'ref', 'sy', 'eid', 'checked', 'ea', 'eb', 'ninl')
+    def __init__(self, a, b, X, made, ref, sy, eid, checked, ea, eb, ninl=0):
         self.a, self.b, self.X, self.made, self.ref, self.sy, self.eid, self.checked, self.ea, self.eb = a, b, tuple(float(v) for v in X), made, ref, sy, eid, checked, ea, eb
+        self.ninl = int(ninl) if ninl and ninl == ninl else 0     # inliers of the lock (the largest count among its solves); 0 = unknown
     def X_from(self, frm, to):
         """frm's world into to's world along this edge (X maps b's world into a's)."""
         return self.X if (to == self.a and frm == self.b) else x_inverse(self.X)
@@ -78,8 +86,9 @@ class Edge:
 # ------------------------------------------------------------------ heartbeat datagram
 def encode_hb(me, epoch, session, t, pos, mac, edges, dropped, S, U, flags=0):
     b = [HDR.pack(MAGIC, VER, me, epoch & 0xFF, flags, session & 0xFFFFFFFF, t, *pos, mac, len(edges))]
-    for (peer, pep, lid, X, made, ref, sy, chk) in edges:
-        b.append(EDG.pack(peer, pep & 0xFF, lid & 0xFFFF, *X, max(t - made, 0.0), max(t - ref, 0.0), sy if sy == sy else -1.0, int(bool(chk))))
+    for ed in edges:                                              # (peer, peer epoch, lock id, X, made, ref, yaw sigma, checked[, inliers])
+        peer, pep, lid, X, made, ref, sy, chk = ed[:8]; ninl = int(ed[8]) if len(ed) > 8 and ed[8] and ed[8] == ed[8] else 0
+        b.append(EDG.pack(peer, pep & 0xFF, lid & 0xFFFF, *X, max(t - made, 0.0), max(t - ref, 0.0), sy if sy == sy else -1.0, int(bool(chk)), min(max(ninl, 0), 0xFFFF)))
     b.append(struct.pack('<B', len(dropped)) + b''.join(struct.pack('<H', lid & 0xFFFF) for lid in dropped))
     b.append(struct.pack('<B', len(S)) + bytes(S) + struct.pack('<B', len(U)) + bytes(U))
     return b''.join(b)
@@ -92,8 +101,8 @@ def decode_hb(g):
         if mg != MAGIC or ver != VER: return None
         o = HDR.size; E = []
         for _ in range(n):
-            peer, pep, lid, yw, x, y, z, am, ar, sy, chk = EDG.unpack_from(g, o); o += EDG.size
-            E.append({'peer': peer, 'pep': pep, 'lid': lid, 'X': (yw, x, y, z), 'age_made': am, 'age_ref': ar, 'sy': sy if sy >= 0 else float('nan'), 'checked': bool(chk)})
+            peer, pep, lid, yw, x, y, z, am, ar, sy, chk, ninl = EDG.unpack_from(g, o); o += EDG.size
+            E.append({'peer': peer, 'pep': pep, 'lid': lid, 'X': (yw, x, y, z), 'age_made': am, 'age_ref': ar, 'sy': sy if sy >= 0 else float('nan'), 'checked': bool(chk), 'ninl': ninl})
         nd = g[o]; o += 1; D = [struct.unpack_from('<H', g, o + 2 * i)[0] for i in range(nd)]; o += 2 * nd
         nS = g[o]; S = list(g[o + 1:o + 1 + nS]); o += 1 + nS; nU = g[o]; U = list(g[o + 1:o + 1 + nU])
         return {'drone': me, 'epoch': ep, 'flags': fl, 'session': ses, 't': t, 'pos': (px, py, pz), 'mac': mac, 'edges': E, 'dropped': D, 'S': S, 'U': U}
@@ -170,9 +179,10 @@ class Graph:
                 if self.ownkey.get(pid) != key or pid not in self.own:
                     if pid in self.own: self.dropped[self.own[pid].eid[1]] = t
                     self.lid = (self.lid + 1) & 0xFFFF; sy = float(np.median([m.get('sy', np.nan) for m in p.lock.members])) if p.lock.members else float('nan')
-                    self.own[pid] = Edge(self.me, pid, est, float(p.t_lock), float(p.maint.t_gate), sy, (self.me, self.lid), False, self.epoch, p.epoch)
+                    ninl = max((int(v) for v in (m.get('ninl') for m in p.lock.members) if v is not None and v == v), default=0)
+                    self.own[pid] = Edge(self.me, pid, est, float(p.t_lock), float(p.maint.t_gate), sy, (self.me, self.lid), False, self.epoch, p.epoch, ninl)
                     self.ownkey[pid] = key; self.hb_now = True; self.cnt['own_lock'] += 1
-                    self.log('graph_edge', what='own', peer=pid, lid=self.lid, X=list(est), sy=sy)
+                    self.log('graph_edge', what='own', peer=pid, lid=self.lid, X=list(est), sy=sy, ninl=ninl)
                 else:
                     e = self.own[pid]
                     if float(p.maint.t_gate) > e.ref + 1e-9: self.cnt['own_refresh'] += 1
@@ -219,7 +229,7 @@ class Graph:
             eid = (x, e['lid'])
             if eid in self.black: continue
             chk = e['checked'] or (old is not None and eid in old['edges'] and old['edges'][eid].checked)
-            E[eid] = Edge(x, e['peer'], e['X'], t - e['age_made'], t - e['age_ref'], e['sy'], eid, chk, h['epoch'], e['pep'])
+            E[eid] = Edge(x, e['peer'], e['X'], t - e['age_made'], t - e['age_ref'], e['sy'], eid, chk, h['epoch'], e['pep'], e['ninl'])
         for lid in h['dropped']: self.black.setdefault((x, lid), t)
         if old is None or old['epoch'] != h['epoch'] or old['session'] != h['session'] or {k: e.X for k, e in E.items()} != {k: e.X for k, e in old['edges'].items()}:
             self.dirty = True   # a lock made, refreshed or gone: the node steps at once (event mode)
@@ -227,7 +237,7 @@ class Graph:
         return h
 
     def heartbeat(self, t):
-        E = [(p, e.eb if e.eb is not None else 0, e.eid[1], e.X, e.made, e.ref, e.sy, e.checked) for p, e in self.own.items()]
+        E = [(p, e.eb if e.eb is not None else 0, e.eid[1], e.X, e.made, e.ref, e.sy, e.checked, e.ninl) for p, e in self.own.items()]
         S = [x for x in self.S if 0 <= x <= 255]; U = [x for x in self.U if 0 <= x <= 255]
         self.cnt['hb_tx'] += 1
         return encode_hb(self.me, self.epoch, self.session, t, self.pos, self.mac, E, [lid for lid in self.dropped], S, U)
@@ -252,6 +262,14 @@ class Graph:
     def sigma(self, e, t):
         q = min(max(e.sy / self.c.sy_ref, 0.5), 3.0) if e.sy == e.sy else 1.0
         return self.c.sigma0 * q + self.c.drift * max(t - e.ref, 0.0)
+
+    def drop_scores(self, tri, t):
+        """by what a failed triangle loses an edge: the largest goes (a tie: the larger edge id). See 'loops' at the top."""
+        c = self.c
+        if c.drop == 'sigma': return [self.sigma(e, t) for e in tri]
+        q = [e.sy if e.sy == e.sy else c.sy_ref for e in tri]
+        if all(e.ninl > 0 for e in tri): q = [v / math.sqrt(e.ninl) for v, e in zip(q, tri)]
+        return [v * (c.chk_w if e.checked else 1.0) for v, e in zip(q, tri)]
 
     def paths(self, t):
         """{drone: (X: its world into mine, [edges], cost)} for every drone reached, along the configured path."""
@@ -303,8 +321,9 @@ class Graph:
                         for e in tri: e.checked = True
                         self.cnt['loop_ok'] += 1; self.log('graph_loop', ok=True, edges=ids, res_m=round(res, 4), yaw_deg=round(ry, 3))
                     else:
-                        w = max(tri, key=lambda e: (self.sigma(e, t), e.eid))
-                        self.cnt['loop_fail'] += 1; self.log('graph_loop', ok=False, edges=ids, res_m=round(res, 4), yaw_deg=round(ry, 3), dropped=list(w.eid))
+                        q = self.drop_scores(tri, t); w = tri[max(range(3), key=lambda k: (q[k], tri[k].eid))]
+                        self.cnt['loop_fail'] += 1
+                        self.log('graph_loop', ok=False, edges=ids, res_m=round(res, 4), yaw_deg=round(ry, 3), dropped=list(w.eid), q=[float(f'{v:.4g}') for v in q], chk=[bool(e.checked) for e in tri])
                         if w.a == self.me: self._drop_own(w.b, t, 'loop')
                         else: self.black[w.eid] = t
                         return

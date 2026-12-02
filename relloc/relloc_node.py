@@ -78,6 +78,7 @@ def config():
          # the shared-lock graph (README "Graph mode"); off by default
          'c_warm': int(E('RELLOC_C_WARM', '0')), 'event': E('RELLOC_EVENT_SHARE', '0') == '1', 'pose_late': E('RELLOC_POSE_LATE', '0') == '1', 'tx_dump': E('RELLOC_TX_DUMP', ''), 'ray_lut': E('RELLOC_RAY_LUT', '0') == '1', 'fast_side': E('RELLOC_FAST_SIDE', '0') == '1', 'fast_side_check': E('RELLOC_FAST_SIDE_CHECK', '0') == '1', 'own_early': E('RELLOC_OWN_EARLY', '0') == '1', 'event_loop': E('RELLOC_EVENT_LOOP', '0') == '1', 'intake': E('RELLOC_INTAKE', '0') == '1', 'imu_raw': E('RELLOC_IMU_RAW', '0') == '1', 'clock_file': E('RELLOC_CLOCK_FILE', ''), 'ray_lut_check': E('RELLOC_RAY_LUT_CHECK', '0') == '1', 'prep': E('RELLOC_PREP', '0') == '1',
          'graph': E('RELLOC_GRAPH', '0') == '1', 'g_rank': E('RELLOC_GRAPH_RANK', 'auto').strip().lower(), 'g_path': E('RELLOC_GRAPH_PATH', 'sum').strip().lower(),
+         'g_drop': E('RELLOC_GRAPH_DROP', 'q').strip().lower(),   # the edge a failed loop drops: q = yaw sigma / sqrt(inliers), checked counts half; sigma = the rule up to 23dc835
          'g_loop_cm': float(E('RELLOC_GRAPH_LOOP_CM', '25')), 'g_loop_deg': float(E('RELLOC_GRAPH_LOOP_DEG', '2')), 'g_hyst_db': float(E('RELLOC_GRAPH_HYST_DB', '3')),
          'g_thr_dbm': E('RELLOC_GRAPH_THR_DBM', '-80').strip(), 'g_ttl': float(E('RELLOC_GRAPH_TTL_S', '10')), 'g_top': int(E('RELLOC_GRAPH_TOP', '4')),
          'g_search': int(E('RELLOC_GRAPH_SEARCH', '2')), 'g_update': int(E('RELLOC_GRAPH_UPDATE', '2')), 'hb_hz': float(E('RELLOC_HB_HZ', '10')),
@@ -99,6 +100,7 @@ def config():
         if c['transport'] != 'ros2': raise SystemExit('RELLOC_GRAPH=1 needs RELLOC_TRANSPORT=ros2 (a keyframe subscription is the request)')
         if c['g_rank'] not in ('auto', 'id', 'rssi'): raise SystemExit(f"RELLOC_GRAPH_RANK {c['g_rank']!r}: auto, id or rssi")
         if c['g_path'] not in ('sum', 'hops', 'conf'): raise SystemExit(f"RELLOC_GRAPH_PATH {c['g_path']!r}: sum, hops or conf")
+        if c['g_drop'] not in ('q', 'sigma'): raise SystemExit(f"RELLOC_GRAPH_DROP {c['g_drop']!r}: q or sigma")
         if not (0 < c['g_loop_cm'] <= 200 and 0 < c['g_loop_deg'] <= 30 and c['g_hyst_db'] >= 0 and c['g_ttl'] > 0 and 1 <= c['hb_hz'] <= 50):
             raise SystemExit('RELLOC_GRAPH_LOOP_CM / _LOOP_DEG / _HYST_DB / _TTL_S / RELLOC_HB_HZ out of range')
         if c['g_top'] < 1 or c['g_search'] < 0 or c['g_update'] < 0: raise SystemExit('RELLOC_GRAPH_TOP >= 1, RELLOC_GRAPH_SEARCH / _UPDATE >= 0')
@@ -242,7 +244,7 @@ def main():
     from modules.xfeat import XFeat
 
     if C['graph']:
-        summary['graph'] = {'rank': C['g_rank'], 'path': C['g_path'], 'loop_cm': C['g_loop_cm'], 'loop_deg': C['g_loop_deg'], 'hyst_db': C['g_hyst_db'],
+        summary['graph'] = {'rank': C['g_rank'], 'path': C['g_path'], 'drop': C['g_drop'], 'loop_cm': C['g_loop_cm'], 'loop_deg': C['g_loop_deg'], 'hyst_db': C['g_hyst_db'],
                             'thr_dbm': C['g_thr_dbm'], 'ttl_s': C['g_ttl'], 'top': C['g_top'], 'search': C['g_search'], 'update': C['g_update'], 'hb_hz': C['hb_hz'],
                             'radio_if': C['radio_if'] or 'auto (the ad-hoc interface, if any)'}
     if C['local_lo']: os.environ['ROS_LOCALHOST_ONLY'] = '1'   # the node's own context stays on the drone; the radio context is made with 0
@@ -693,9 +695,9 @@ def main():
             elif C['g_rank'] == 'rssi': print('[relloc] WARNING: RELLOC_GRAPH_RANK=rssi but no ad-hoc (IBSS) interface: drones ranked by number', flush=True)
         GR = GRM.Graph(C['id'], nd, GRM.Cfg(rank='rssi' if rssi is not None else 'id', path=C['g_path'], loop_m=C['g_loop_cm'] / 100.0, loop_deg=C['g_loop_deg'],
                                             hyst_db=C['g_hyst_db'], thr_dbm=C['g_thr_dbm'], ttl=C['g_ttl'], top=C['g_top'], n_search=C['g_search'],
-                                            n_update=C['g_update'], hb_hz=C['hb_hz'], event=C['event']), log, SESSION, rssi)
+                                            n_update=C['g_update'], hb_hz=C['hb_hz'], event=C['event'], drop=C['g_drop']), log, SESSION, rssi)
         log('graph', rank='rssi (' + rssi.ifname + ')' if rssi is not None else 'drone number', mac=rssi.mac.hex() if rssi is not None else None)
-        print(f"[relloc] graph mode: drones ranked by {'signal on ' + rssi.ifname if rssi is not None else 'drone number'}, path {C['g_path']}, loop {C['g_loop_cm']:g} cm / {C['g_loop_deg']:g} deg, heartbeat {C['hb_hz']:g} Hz", flush=True)
+        print(f"[relloc] graph mode: drones ranked by {'signal on ' + rssi.ifname if rssi is not None else 'drone number'}, path {C['g_path']}, loop {C['g_loop_cm']:g} cm / {C['g_loop_deg']:g} deg (a failed loop drops by {C['g_drop']}), heartbeat {C['hb_hz']:g} Hz (version {GRM.VER})", flush=True)
     def on_hb(g, t):
         h = GR.on_heartbeat(g, t)
         if h is None: return

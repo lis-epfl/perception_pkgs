@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Graph mode (live/graph.py) on a fake node: transforms, heartbeat codec, own edges (lock, refresh, withdraw, expiry), adopted and chained
-transforms, the three path rules, loop checks (pass / fail and which edge goes), the two-way check from the heartbeats (no pair-protocol
+transforms, the three path rules, loop checks (pass / fail and which edge goes: yaw sigma / sqrt(inliers), a checked edge counting half;
+the rule before by setting), the two-way check from the heartbeats (no pair-protocol
 messages in graph mode), ranking (number, signal with threshold and hysteresis), the 2 + 2 jobs and the subscriptions they ask for, VIO
 epochs. CPU only, no ROS.  usage: python3 test/test_graph.py"""
 import os, sys, math, random
@@ -20,8 +21,9 @@ class Obj:
 class FakeNode:
     """node15 as the graph sees it: peers with lock / maint / t_lock / epoch / link, and drop_lock."""
     def __init__(self): self.peers = {}; self.drops = []
-    def lock(self, pid, X, t, sy=0.05, epoch=0):
-        self.peers[pid] = Obj(lock=Obj(locked=True, members=[{'sy': sy}, {'sy': sy}]), maint=Obj(est=np.array(X, float), t_gate=t), t_lock=t, epoch=epoch, link=None)
+    def lock(self, pid, X, t, sy=0.05, epoch=0, ninl=None):
+        m = {'sy': sy} if ninl is None else {'sy': sy, 'ninl': ninl}     # a solve of the lock (node15: the PeerLock members carry sy and ninl)
+        self.peers[pid] = Obj(lock=Obj(locked=True, members=[dict(m), dict(m, ninl=ninl - 7) if ninl is not None else dict(m)]), maint=Obj(est=np.array(X, float), t_gate=t), t_lock=t, epoch=epoch, link=None)
     def refresh(self, pid, X, t): p = self.peers[pid]; p.maint.est = np.array(X, float); p.maint.t_gate = t
     def withdraw(self, pid): p = self.peers[pid]; p.lock.locked = False; p.maint.est = None
     def drop_lock(self, pid, t, why): self.drops.append((pid, why)); self.withdraw(pid); return True
@@ -38,7 +40,7 @@ def mkgraph(me, nd, **kw):
 
 def hb_from(other, t, pos, epoch=0, S=(), U=(), dropped=()):
     """the heartbeat datagram another drone sends (its own edges from its graph object)."""
-    E = [(p, e.eb if e.eb is not None else 0, e.eid[1], e.X, e.made, e.ref, e.sy, e.checked) for p, e in other.own.items()]
+    E = [(p, e.eb if e.eb is not None else 0, e.eid[1], e.X, e.made, e.ref, e.sy, e.checked, e.ninl) for p, e in other.own.items()]
     return G.encode_hb(other.me, epoch, other.session, t, pos, b'\0' * 6, E, list(dropped), list(S), list(U))
 
 
@@ -49,12 +51,16 @@ def main():
     check('compose with inverse is identity', close(G.x_apply(G.x_compose(X, G.x_inverse(X)), p), p))
     check('true transforms chain', close(G.x_compose(true_X(W, 0, 1), true_X(W, 1, 2)), true_X(W, 0, 2), 1e-9))
     # heartbeat codec
-    hb = G.encode_hb(3, 260, 99, 12.5, (1, 2, 3), bytes(range(6)), [(6, 1, 7, (10.0, 1.0, 2.0, 3.0), 10.0, 12.0, 0.04, True)], [5, 9], [6, 10], [1])
+    hb = G.encode_hb(3, 260, 99, 12.5, (1, 2, 3), bytes(range(6)), [(6, 1, 7, (10.0, 1.0, 2.0, 3.0), 10.0, 12.0, 0.04, True, 512)], [5, 9], [6, 10], [1])
     h = G.decode_hb(hb)
     check('heartbeat round trip', h is not None and h['drone'] == 3 and h['epoch'] == 260 % 256 and h['edges'][0]['peer'] == 6 and h['edges'][0]['lid'] == 7
           and abs(h['edges'][0]['age_ref'] - 0.5) < 1e-5 and h['edges'][0]['checked'] and h['dropped'] == [5, 9] and h['S'] == [6, 10] and h['U'] == [1]
           and h['mac'] == bytes(range(6)), str(h))
-    check('heartbeat size 37 + 33 per edge + lists', len(hb) == 37 + 33 + 1 + 4 + 1 + 2 + 1 + 1, len(hb))
+    check('heartbeat size 37 + 35 per edge + lists', len(hb) == 37 + 35 + 1 + 4 + 1 + 2 + 1 + 1, len(hb))
+    h8 = G.decode_hb(G.encode_hb(3, 0, 99, 12.5, (1, 2, 3), bytes(6), [(6, 1, 7, (10.0, 1.0, 2.0, 3.0), 10.0, 12.0, 0.04, True), (5, 1, 8, (0.0, 0.0, 0.0, 0.0), 10.0, 12.0, 0.04, False, 70000)], [], [], []))
+    check('heartbeat carries the inliers of each lock (none given: 0 = unknown; at most 65535)', h['edges'][0]['ninl'] == 512 and [e['ninl'] for e in h8['edges']] == [0, 65535], (h['edges'], h8['edges']))
+    old = bytearray(hb); old[2] = 1
+    check('a heartbeat of the version before (33-B edge records) is not read', G.VER == 2 and G.decode_hb(bytes(old)) is None and G.is_hb(bytes(old)))
     check('not a heartbeat: calibration / keyframe datagrams', not G.is_hb(b'RC' + b'\0' * 40) and not G.is_hb(b'R2' + b'\0' * 40))
 
     # A (0) locks B (1); B and C (2) each run a graph; C hears A's heartbeat only through ... every drone hears every heartbeat here
@@ -87,6 +93,29 @@ def main():
     check('wrong lock: loop fails, the weakest (own, sigma larger) is dropped', fails and nC2.drops == [(0, 'loop')] and 0 not in gC2.own, (fails, nC2.drops))
     gC2.step(t + 1.1, P[2], 0)
     check('... and the drone still knows A through B (chain)', gC2.out.get(0, {}).get('kind') == 'chained', gC2.out.get(0))
+    # which edge of a failed triangle goes (2 Dec 2026): the largest yaw sigma / sqrt(inliers), a checked edge counting half.
+    # Triangle A's lock of B, B's lock of C, C's lock of A (60 cm off, so that the loop fails), seen from C.
+    def failing(a, b, c, mark=False, **kw):
+        nA_, nB_, nC_ = FakeNode(), FakeNode(), FakeNode(); gA_, _ = mkgraph(0, nA_); gB_, _ = mkgraph(1, nB_); gC_, lC_ = mkgraph(2, nC_, **kw)
+        for o in (0, 1): gC_.heard[o] = {'t': 0.0, 'epoch': 0, 'session': 1000 + o, 'pos': P[o], 'mac': b'\0' * 6, 'edges': {}, 'S': [], 'U': []}
+        nA_.lock(1, true_X(W, 0, 1), 5.0, **a); gA_.step(5.0, P[0], 0); nB_.lock(2, true_X(W, 1, 2), 5.0, **b); gB_.step(5.0, P[1], 0)
+        nC_.lock(0, Xbad, 5.0, **c); gC_.step(5.0, P[2], 0)                       # no edge of the others heard yet: no triangle
+        if mark: gC_.own[0].checked = True
+        gC_.on_heartbeat(hb_from(gA_, 5.1, P[0]), 5.1); gC_.on_heartbeat(hb_from(gB_, 5.1, P[1]), 5.1); gC_.step(5.1, P[2], 0)
+        f = [d for k, d in lC_ if k == 'graph_loop' and not d['ok']]
+        return (f[0]['dropped'][0] if f else None), nC_.drops, f, gC_
+    who, drops, f, g_ = failing(dict(sy=0.12, ninl=900), dict(sy=0.05, ninl=600), dict(sy=0.10, ninl=100))
+    check('failed loop: the largest yaw sigma / sqrt(inliers) goes (C: 0.10 / 10; A has the larger sigma, 0.12 / 30)', who == 2 and drops == [(0, 'loop')]
+          and g_.own == {} and close(f[0]['q'], [0.12 / 30, 0.05 / math.sqrt(600), 0.10 / 10], 1e-5) and f[0]['chk'] == [False, False, False], (who, drops, f))
+    who, drops, f, g_ = failing(dict(sy=0.09, ninl=900), dict(sy=0.05, ninl=900), dict(sy=0.10, ninl=400), mark=True)
+    who0, drops0, _, _ = failing(dict(sy=0.09, ninl=900), dict(sy=0.05, ninl=900), dict(sy=0.10, ninl=400))
+    check('a checked edge counts half: C (0.005, checked: 0.0025) stays, A (0.003) is no longer used; unchecked, C goes', who == 0 and drops == [] and 0 in g_.own
+          and any(e[0] == 0 for e in g_.black) and f[0]['chk'] == [False, False, True] and who0 == 2 and drops0 == [(0, 'loop')], (who, drops, f, who0, drops0))
+    who, drops, f, g_ = failing(dict(sy=0.12, ninl=900), dict(sy=0.05), dict(sy=0.10, ninl=100))
+    check('an inlier count unknown: the three are compared on the yaw sigma alone (A: 0.12)', who == 0 and drops == [] and close(f[0]['q'], [0.12, 0.05, 0.10], 1e-6), (who, drops, f))
+    who, drops, f, g_ = failing(dict(sy=0.12, ninl=900), dict(sy=0.05, ninl=600), dict(sy=0.10, ninl=100), drop='sigma')
+    check("drop='sigma' (RELLOC_GRAPH_DROP=sigma): the rule before, the largest path sigma (A: 7.2 cm; C: 6 cm)", who == 0 and drops == []
+          and close(f[0]['q'], [0.072 + 0.0025 * 0.1, 0.03 + 0.0025 * 0.1, 0.06 + 0.0025 * 0.1], 1e-4), (who, drops, f))
     # path rules: two routes 0 -> 3: direct (a poor lock, 9 s old: sigma 3 x 3 + 2.25 cm) or via 4 (two fresh good locks: 3 + 3 cm);
     # 'sum' and 'conf' take the chain, 'hops' the direct edge. (With equal quality a direct edge always wins 'sum': 10 s of drift is 2.5 cm,
     # less than a second edge's 3 cm, as the graph study found one lock better than a chain of two: 2.4 vs 4.1 cm.)

@@ -295,7 +295,9 @@ explain 8.11), with best-guess settings: the strategy study that was to choose t
   delivers (at most 1.5 s). Two drones on the ad-hoc link (30 Nov, rt_match test): a new subscription delivered after 8-12 ms (median),
   26-93 ms (p99), 0 timeouts in 600, also under radio load like 6 drones taking off.
 - **Heartbeat**: 10 Hz (`RELLOC_HB_HZ`) on the control topic, and at once (at least 50 ms apart; no spacing with `RELLOC_EVENT_SHARE=1`) when an own lock is made, refreshed or
-  dropped: drone, VIO epoch, session, position in its own VIO world, radio MAC, its live locks (37 B + 33 B per lock).
+  dropped: drone, VIO epoch, session, position in its own VIO world, radio MAC, its live locks (37 B + 35 B per lock: transform, time since
+  it was made and last refreshed, yaw sigma, checked mark, inliers). Heartbeat version 2 since 2 Dec 2026, when the inliers were added:
+  a drone on an older commit does not read it and is not read, so in graph mode all drones of a flight must run the same commit.
 - **Locks are edges**, used at once by every drone that hears them (no reverse-lock confirmation needed); one lock serves both directions.
   An edge lives `RELLOC_GRAPH_TTL_S` (10 s) after its last refresh (an agreeing maintenance solve). An own lock not refreshed in time is
   dropped and its pair searched again when needed. Edges to a drone whose VIO restarted are not used.
@@ -308,8 +310,12 @@ explain 8.11), with best-guess settings: the strategy study that was to choose t
   search timeout, cooldown or rotation. An update of a member I hold no lock on is a 1-Hz search that may lock it. Maintenance takes any
   peer keyframe at least 0.75 s after the previous one (a 1-Hz stream arrives at any phase; node15 `maint_free`).
 - **Loops** are checked after use: every triangle of live edges with an unchecked edge, residual at the three drones' positions
-  <= `RELLOC_GRAPH_LOOP_CM` (25) and <= `RELLOC_GRAPH_LOOP_DEG` (2): its edges are checked; otherwise the weakest edge (largest sigma) is
-  dropped (an own lock with node15 `drop_lock`, another drone's ignored from then on).
+  <= `RELLOC_GRAPH_LOOP_CM` (25) and <= `RELLOC_GRAPH_LOOP_DEG` (2): its edges are checked; otherwise ONE edge is dropped (an own lock
+  with node15 `drop_lock`, another drone's ignored from then on). Which one (`RELLOC_GRAPH_DROP=q`, the default since 2 Dec 2026): the
+  edge with the largest yaw sigma / sqrt(inliers), an edge that is already checked counting half. The yaw sigma is the median of the
+  lock's solves, the inliers the largest count among them; the three edges are compared on the yaw sigma alone when an inlier count is
+  unknown. `RELLOC_GRAPH_DROP=sigma` is the rule before (the largest path sigma, below). The failed loop is logged with the three
+  scores (`q`) and checked marks (`chk`).
 - **Two-way check** without messages: graph mode runs node15 without the pair protocol (no 60-B estimate messages; the per-peer status
   stays `provisional`). Each drone compares its lock of B with B's own lock of it, read from B's heartbeat, at every change of either:
   within 20 cm / 2 deg at B's position (the pair protocol's test, `rule15.est_agree`) both edges are checked; a disagreement changes
@@ -321,13 +327,25 @@ explain 8.11), with best-guess settings: the strategy study that was to choose t
   inverted, or chained), `transform_6dof` for own locks, `position` at 10 Hz from the heartbeats. The status JSON adds `graph` (top 4,
   searches, updates, live edges, per drone kind / hops / checked / sigma, counters, signal per drone on ad-hoc); the log adds `graph_edge`,
   `graph_drop`, `graph_loop`, `graph_pair`, `graph_jobs`, `output_graph`; the census `graph`.
+- **Why this drop rule** (relloc2 review24/graphlock/dropedge, explain 8.12; 2 Dec 2026): the recorded solves of emulated three-drone
+  encounters replayed through the lock rule, the maintenance and this graph code. Our own drones never fail a loop (20,798 tested), so
+  they cannot rank rules; with locks like theirs in simulated triangles the old rule is right 96-98 % of the time and the new one
+  within a point of it. Where loops do fail (one look-alike place in TUM-VI with the rule as flown; many wrong locks from a weakened
+  lock rule on TUM-VI and EuRoC) the rule names the wrong edge at the first failed loop in 94 / 89, 92 / 93 and 68 / 77 % (graph jobs /
+  every pair searched at the full rate), the old rule in 89 / 40, 47 / 19 and 40 / 30 %. The yaw sigma shows an ordinary bad lock, the
+  inliers a look-alike one (clean geometry, few matches); the checked mark sits on the wrong edge in 0-15 % of those loops and on a
+  correct one in 33-95 %. Counting a checked edge half, not last, avoids protecting a slightly wrong lock that passed one of its two
+  triangles at take-off. The maintenance still removes most wrong locks by itself (60-82 %). Not changed and seen in the same test: with
+  both drones of a pair holding a lock of each other only one of the two locks enters a triangle; two locks of opposite direction that
+  agree are checked and a triangle of checked edges is not tested (two look-alike locks agree); a two-way disagreement changes nothing.
 - **Why these settings**: path `sum`: one lock beats a chain of two (2.4 vs 4.1 cm in the graph study) and it weighs freshness; loop
   25 cm / 2 deg: correct drone triangles reach 10.9 cm / 0.57 deg at p99 (graph study Table 3), the margin covers 10 s of unrefreshed drift,
   and the gross wrong locks (0.7-1.9 m look-alikes) are far above; hysteresis 3 dB: heading alone moves the signal 3-6 dB (18 Nov bench);
   threshold -80 dBm: the bench links at 2-6 m were -62 to -73 dBm.
 - `RELLOC_LOCAL_LOCALHOST=1` (with its own `RELLOC_ROS_DOMAIN`): the node's own ROS 2 context is localhost-only, its radio context is not, so
   only relloc's radio part announces itself on the radio. Not tested with the flight stack.
-- Tests (30 Nov): `test/test_graph.py` (27 checks: transforms, heartbeat, own edges, adoption, chains, the three path rules, loops,
+- Tests (30 Nov; the drop rule 2 Dec): `test/test_graph.py` (36 checks: transforms, heartbeat, own edges, adoption, chains, the three path rules, loops
+  and which edge a failed one drops,
   the two-way check, expiry, epochs, ranking, hysteresis, jobs); the transport with real ROS 2 on one computer (discovery, requests, the 4 -> 1 Hz switch without
   a gap, 1 Hz = every 4th keyframe). Orin NX (612 MHz, both DLA cores, MPS), live nodes on recorded flights in graph mode
   (relloc2 review24/orinfinal raw/og2):
