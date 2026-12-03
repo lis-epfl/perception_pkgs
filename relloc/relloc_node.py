@@ -79,6 +79,11 @@ def config():
          'c_warm': int(E('RELLOC_C_WARM', '0')), 'event': E('RELLOC_EVENT_SHARE', '0') == '1', 'pose_late': E('RELLOC_POSE_LATE', '0') == '1', 'tx_dump': E('RELLOC_TX_DUMP', ''), 'ray_lut': E('RELLOC_RAY_LUT', '0') == '1', 'fast_side': E('RELLOC_FAST_SIDE', '0') == '1', 'fast_side_check': E('RELLOC_FAST_SIDE_CHECK', '0') == '1', 'own_early': E('RELLOC_OWN_EARLY', '0') == '1', 'event_loop': E('RELLOC_EVENT_LOOP', '0') == '1', 'intake': E('RELLOC_INTAKE', '0') == '1', 'imu_raw': E('RELLOC_IMU_RAW', '0') == '1', 'clock_file': E('RELLOC_CLOCK_FILE', ''), 'ray_lut_check': E('RELLOC_RAY_LUT_CHECK', '0') == '1', 'prep': E('RELLOC_PREP', '0') == '1',
          'graph': E('RELLOC_GRAPH', '0') == '1', 'g_rank': E('RELLOC_GRAPH_RANK', 'auto').strip().lower(), 'g_path': E('RELLOC_GRAPH_PATH', 'sum').strip().lower(),
          'g_drop': E('RELLOC_GRAPH_DROP', 'q').strip().lower(),   # the edge a failed loop drops: q = yaw sigma / sqrt(inliers), checked counts half; sigma = the rule up to 23dc835
+         # accuracy (review24/graphlock/limits, 3 Dec 2026): pair-mode confirmation limit and mode, the fused confirmed output, the maintenance
+         # blending weight and withdrawal limit (the rule up to dc17349: RELLOC_CONFIRM_CM 20, _DEG 2, _MODE once, _FUSE 0, RELLOC_MAINT_WEIGHT 0.7)
+         'conf_cm': float(E('RELLOC_CONFIRM_CM', '8')), 'conf_deg': float(E('RELLOC_CONFIRM_DEG', '1')),
+         'conf_mode': E('RELLOC_CONFIRM_MODE', 'continuous').strip().lower(), 'conf_fuse': E('RELLOC_CONFIRM_FUSE', '1') == '1',
+         'maint_w': float(E('RELLOC_MAINT_WEIGHT', '0.5')), 'wd_cm': float(E('RELLOC_WITHDRAW_CM', '20')), 'wd_deg': float(E('RELLOC_WITHDRAW_DEG', '2')),
          'g_loop_cm': float(E('RELLOC_GRAPH_LOOP_CM', '25')), 'g_loop_deg': float(E('RELLOC_GRAPH_LOOP_DEG', '2')), 'g_hyst_db': float(E('RELLOC_GRAPH_HYST_DB', '3')),
          'g_thr_dbm': E('RELLOC_GRAPH_THR_DBM', '-80').strip(), 'g_ttl': float(E('RELLOC_GRAPH_TTL_S', '10')), 'g_top': int(E('RELLOC_GRAPH_TOP', '4')),
          'g_search': int(E('RELLOC_GRAPH_SEARCH', '2')), 'g_update': int(E('RELLOC_GRAPH_UPDATE', '2')), 'hb_hz': float(E('RELLOC_HB_HZ', '10')),
@@ -104,6 +109,9 @@ def config():
         if not (0 < c['g_loop_cm'] <= 200 and 0 < c['g_loop_deg'] <= 30 and c['g_hyst_db'] >= 0 and c['g_ttl'] > 0 and 1 <= c['hb_hz'] <= 50):
             raise SystemExit('RELLOC_GRAPH_LOOP_CM / _LOOP_DEG / _HYST_DB / _TTL_S / RELLOC_HB_HZ out of range')
         if c['g_top'] < 1 or c['g_search'] < 0 or c['g_update'] < 0: raise SystemExit('RELLOC_GRAPH_TOP >= 1, RELLOC_GRAPH_SEARCH / _UPDATE >= 0')
+    if c['conf_mode'] not in ('continuous', 'once'): raise SystemExit(f"RELLOC_CONFIRM_MODE {c['conf_mode']!r}: continuous or once")
+    if not (0 < c['conf_cm'] <= 100 and 0 < c['conf_deg'] <= 30 and 0 < c['maint_w'] <= 1 and 0 < c['wd_cm'] <= 200 and 0 < c['wd_deg'] <= 30):
+        raise SystemExit('RELLOC_CONFIRM_CM / _DEG, RELLOC_MAINT_WEIGHT, RELLOC_WITHDRAW_CM / _DEG out of range')
     c['g_thr_dbm'] = None if c['g_thr_dbm'] in ('', 'none') else float(c['g_thr_dbm'])
     if c['local_lo'] and (c['transport'] != 'ros2' or c['ros_domain'] is None):
         raise SystemExit('RELLOC_LOCAL_LOCALHOST=1 needs RELLOC_TRANSPORT=ros2 with its own RELLOC_ROS_DOMAIN')
@@ -408,7 +416,9 @@ def main():
                 dec['_pf'] = {'rays': round(pf.get('rays', 0.0), 1), 'gpu': round(pf.get('gpu', 0.0), 1), 'sync': round(1e3 * (time.perf_counter() - _t3), 1), 'thr': threading.current_thread().name[-4:]}
         return dec['_B']
     nd = RCV.LiveNode(codec, RX.solve, own, [], win=0.25, rule=None, clock_free=True, own_id=C['id'], rig=CAL.RIG, own_fx=cal.fx, pair_protocol=not C['graph'], maint_free=C['graph'], six_primary=C['six'],
-                      nearest_first=C['nearest'], near_min_inl=C['near_inl'])
+                      nearest_first=C['nearest'], near_min_inl=C['near_inl'],
+                      link_kw={'m': C['conf_cm'] / 100.0, 'd': C['conf_deg'], 'continuous': C['conf_mode'] == 'continuous', 'fuse': C['conf_fuse']},
+                      maint_kw={'weight': C['maint_w'], 'withdraw_m': C['wd_cm'] / 100.0, 'withdraw_deg': C['wd_deg']})
     SQ = RCV.LiveQueue(nd)
     PIPE = None
     if C['pipe']:   # the pipelined receiver (live/pipe.py): P -> G -> C stages, up to RELLOC_NFLIGHT requests in flight, C in a worker process
@@ -543,7 +553,7 @@ def main():
     def pub_for(pid):
         if pid not in pubs:
             b = f'{C["topic"]}/peer{pid}'
-            pubs[pid] = {k: ros.create_publisher(TransformStamped, f'{b}/{k}', 10) for k in ('transform', 'transform_4dof', 'transform_6dof')}
+            pubs[pid] = {k: ros.create_publisher(TransformStamped, f'{b}/{k}', 10) for k in ('transform', 'transform_4dof', 'transform_6dof', 'transform_confirmed')}
             pubs[pid]['position'] = ros.create_publisher(PointStamped, f'{b}/position', 10)
         return pubs[pid]
     pub_status = ros.create_publisher(String, f'{C["topic"]}/status', 10)
@@ -556,7 +566,7 @@ def main():
     LAST = {}
     def publish(pid, t):
         s = nd.state(pid); P = pub_for(pid)
-        key = (s['status'], None if s['e4'] is None else tuple(s['e4']), None if s['e6'] is None else tuple(s['e6']), None if s['adopted'] is None else tuple(s['adopted']))
+        key = (s['status'], None if s['e4'] is None else tuple(s['e4']), None if s['e6'] is None else tuple(s['e6']), None if s['adopted'] is None else tuple(s['adopted']), None if s['conf4'] is None else tuple(s['conf4']))
         if LAST.get(pid) == key: return s
         LAST[pid] = key
         if GR is None:   # graph mode: publish_graph() publishes every transform (own lock, adopted or chained)
@@ -564,7 +574,8 @@ def main():
             if s['e6'] is not None: P['transform_6dof'].publish(tf_msg(pid, s['e6'][:9].reshape(3, 3), s['e6'][9:12], t))
             prim = (s['e6'][:9].reshape(3, 3), s['e6'][9:12]) if (C['six'] and s['e6'] is not None) else ((Rz(s['e4'][0]), s['e4'][1:4]) if s['e4'] is not None else None)
             if prim is not None: P['transform'].publish(tf_msg(pid, *prim, t))
-        log('output', peer=pid, status=s['status'], confirmed=s['confirmed'], source=s['source'], e4=s['e4'], e6=s['e6'], adopted=s['adopted'], degraded=s['degraded'],
+            if s['conf4'] is not None: P['transform_confirmed'].publish(tf_msg(pid, Rz(s['conf4'][0]), s['conf4'][1:4], t))
+        log('output', peer=pid, status=s['status'], confirmed=s['confirmed'], source=s['source'], e4=s['e4'], e6=s['e6'], adopted=s['adopted'], degraded=s['degraded'], conf4=s['conf4'],
             tilt6_deg=None if s['e6'] is None else SIX.tilt_deg(s['e6']), n_lock=s['n_lock'], n_withdraw=s['n_withdraw'], n_shadow_withdraw=s['n_shadow_withdraw'])
         return s
     HDR = {}
@@ -580,10 +591,11 @@ def main():
             if C['six']: prim = (s['e6'][:9].reshape(3, 3), s['e6'][9:12])
         P['transform'].publish(tf_msg(y, *prim, t))
         log('output_graph', peer=y, route=o['kind'], hops=o['hops'], checked=o['checked'], sigma=o['sigma'], X=list(X), edges=o['edges'])
-    def publish_position(pid, h):
+    def publish_position(pid, h, t_now=None):
         if GR is not None: return   # graph mode: positions from the heartbeats (10 Hz), on_hb()
         s = nd.state(pid)
         if not s['locked']: return
+        if s['conf4'] is not None: pub_for(pid)['transform_confirmed'].publish(tf_msg(pid, Rz(s['conf4'][0]), s['conf4'][1:4], t_now if t_now is not None else now()))   # 5 Hz while confirmed
         p = np.array([h['x'], h['y'], h['z']])
         x = (s['e6'][:9].reshape(3, 3) @ p + s['e6'][9:12]) if (C['six'] and s['e6'] is not None) else (Rz(s['e4'][0]) @ p + s['e4'][1:4])
         tp = nd._peer_time(nd.peers[pid], h)   # the peer's keyframe time on this drone's clock (node15's clock-offset estimate)
@@ -731,7 +743,7 @@ def main():
             h = PC.Codec.keyframe_header(g)
             if HDR.get((drone, kf)) is None:
                 HDR[(drone, kf)] = True; log('peer_kf', peer=drone, kf=kf, t_hdr=h['t'], t_arr=t, epoch=h['epoch'], pose=[h['roll'], h['pitch'], h['yaw'], h['x'], h['y'], h['z']], health=h['health'])
-                publish_position(drone, h)
+                publish_position(drone, h, t)
                 for kk in [kk for kk in HDR if kk[0] == drone and kk[1] < kf - 50]: del HDR[kk]
     NS = collections.Counter()   # pipelined receiver: requests dropped at completion (cond2, peer_changed), solve errors
     def complete(pid, dec, i, rank, t_av, stt, s, ms, extra, own_epoch=None):

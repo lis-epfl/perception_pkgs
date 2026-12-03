@@ -191,7 +191,8 @@ class LiveNode(node15.Node):
         else: status = 'provisional' if locked else 'searching'
         if not locked and o['source'] is None: status = 'searching' if status in ('none', 'withdrawn') else status
         prim = (six.to4(e6, p.p_peer) if e6 is not None else None) if self.six_primary else e4
-        return {'locked': bool(locked), 'status': status, 'confirmed': o['confirmed'] is not None, 'source': o['source'], 'e4': e4, 'e6': e6,
+        conf4 = None if (o['confirmed'] is None or not locked) else np.asarray(o['confirmed'], float)
+        return {'locked': bool(locked), 'status': status, 'confirmed': o['confirmed'] is not None, 'conf4': conf4, 'source': o['source'], 'e4': e4, 'e6': e6,
                 'adopted': (np.asarray(o['provisional'], float) if o['source'] == 'adopted' else None), 'primary': '6dof' if self.six_primary else '4dof',
                 'primary4': prim, 'degraded': bool((p.m6 if self.six_primary else p.maint).degraded) if locked else False, 'p_peer': p.p_peer,
                 't_lock': p.t_lock, 'n_lock': p.n_lock, 'n_withdraw': p.n_withdraw, 'n_shadow_withdraw': p.n_shadow_withdraw}

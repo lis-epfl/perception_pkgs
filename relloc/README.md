@@ -183,14 +183,28 @@ Per peer `<id>`, under `relloc/peer<id>/`, while the own lock holds:
 | `transform` | geometry_msgs/TransformStamped | the primary output (`RELLOC_6DOF`): `global` <- `peer<id>/global`. It maps a point of the peer's VIO world (e.g. its `/poseimu` position) into this drone's VIO world |
 | `transform_4dof` | TransformStamped | rotation about gravity + translation (relloc2's deployed output) |
 | `transform_6dof` | TransformStamped | full rotation + translation |
+| `transform_confirmed` | TransformStamped | pair mode, 4-DoF: published only while the pair is confirmed (on every change and with every peer header, 5 Hz): the average of this drone's estimate and the inverse of the peer's (`RELLOC_CONFIRM_FUSE=1`), else this drone's estimate. The stream to use for avoidance between drones; silent = no agreed transform |
 | `position` | geometry_msgs/PointStamped | the peer's position in its last packet header (5 Hz), mapped by `transform`; stamped with the peer's keyframe time on this drone's clock |
 | `relloc/status` | std_msgs/String (JSON, 1 Hz) | per peer: status, confirmed, both estimates, the relative tilt of the 6-DoF one, lock and withdraw counts |
 
-Status: `searching`; `provisional` (own lock); `confirmed` (the peer's own, independent estimate agrees within 20 cm / 2 deg); `adopted`
-(the peer locked first and its estimate is shown inverted, in the status only). relloc2's rule for consumers: act on `confirmed`, display
-or seed from `provisional`. Graph mode has no pair protocol: there `checked` in the status `graph` takes the place of `confirmed`. The transforms are published when they change (one maintenance solve per second). `position` lags the peer
+Status: `searching`; `provisional` (own lock); `confirmed` (the peer's own, independent estimate agrees with this drone's within
+`RELLOC_CONFIRM_CM` / `RELLOC_CONFIRM_DEG`, 8 cm / 1 deg, at the peer's position); `adopted` (the peer locked first and its estimate is
+shown inverted, in the status only). relloc2's rule for consumers: act on `confirmed` (`transform_confirmed`), display or seed from
+`provisional`. Graph mode has no pair protocol: there `checked` in the status `graph` takes the place of `confirmed`. The transforms are published when they change (one maintenance solve per second). `position` lags the peer
 by the packet's age (about 0.1-0.3 s); a consumer that needs the peer's current position needs its pose stream (relloc2: a 10-Hz pose +
 velocity stream, or a velocity in the packet header; not part of this package).
+
+**Confirmation (pair mode; since 3 Dec 2026).** Both drones of a pair search and lock independently, and each sends its own estimate
+to the other. `RELLOC_CONFIRM_MODE=continuous` (default): the two estimates are compared at every change of either and at every new
+peer header (the peer moves, and a yaw difference grows with the distance); `confirmed` holds only while they agree within 8 cm / 1 deg
+and is revoked at the first disagreement, the withdrawal of either lock or a VIO restart; it returns as soon as they agree again. `once`
+= the rule up to dc17349 (confirmed at the first agreement, then held until the own lock ends; then 20 cm / 2 deg). The maintenance
+blends each new solve into the estimate with weight `RELLOC_MAINT_WEIGHT` 0.5 (0.7 before) and withdraws the lock beyond
+`RELLOC_WITHDRAW_CM` / `_DEG` 20 cm / 2 deg (unchanged: tighter withdrawal brings more re-locks, and with them more wrong ones).
+Both drones of a pair must run the same commit and settings (the confirmed stream depends on both). Tested in
+relloc2/review24/graphlock/limits (28 h of our drones' pairs both ways, round-15 whole-horizon simulator; held-out TUM-VI): share of
+the use more than 10 cm off 3.5 -> 1.5 %, more than 20 cm off 0.13 -> 0.016 %, no episode of 1 s or more over 20 cm (47 before),
+transform available 96.5 % of the locked time (99.9 % before); 10 cm instead of 8 gives 98.3 % and 1.6 / 0.015 %.
 
 The log has one JSON object per line: `own_kf` (every keyframe: pose, height above the first pose, 3-D points, floor, timing, sent or
 not), `takeoff` (the latch), `floor` (each change of the floor), `peer_kf` (every received header), `solve` (every solve: inliers,

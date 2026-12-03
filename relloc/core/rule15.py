@@ -338,6 +338,14 @@ def est_agree(X, Y, p, m=0.20, d=2.0):
     a = _Rz(X[0]) @ p + X[1:4]; b = _Rz(-Y[0]) @ (p - Y[1:4])
     return bool(np.linalg.norm(a - b) <= m and abs(_wrapd(X[0] + Y[0])) <= d)
 
+def est_fuse(X, Y, p):
+    """the average of the own estimate X and the inverse of the peer's own estimate Y, at the peer's position p (peer world): yaw = circular
+    mean of yaw_X and -yaw_Y, translation such that the fused estimate maps p to the midpoint of X(p) and Y^-1(p). Two independent locks:
+    about 1/sqrt(2) of the error of one (review24/graphlock/limits: share of time > 10 cm off 2.3 -> 1.6 % on our drones)."""
+    p = np.asarray(p, float); a = _Rz(X[0]) @ p + X[1:4]; b = _Rz(-Y[0]) @ (p - Y[1:4])
+    yf = float(np.degrees(np.arctan2(np.sin(np.radians(X[0])) + np.sin(np.radians(-Y[0])), np.cos(np.radians(X[0])) + np.cos(np.radians(-Y[0])))))
+    return np.array([yf, *(0.5 * (a + b) - _Rz(yf) @ p)])
+
 class PairLink:
     """round 16: the pair protocol between this drone and ONE peer, on top of the independent locks (both directions keep searching).
     Messages: packet_codec.Codec.encode_est / decode_est (60 B), sent on every (re)lock / maintenance update / withdraw / confirmation, when an ack is owed or requested, at
@@ -351,8 +359,11 @@ class PairLink:
     the provisional stream of both drones (the loser shows the adopted one) until its own estimate is confirmed.
     Epochs: messages carry (sender VIO epoch, epoch of the receiver's VIO the estimate refers to); stale ones are ignored; a VIO epoch change
     on either side drops the peer estimate, the adoption and the confirmation."""
-    def __init__(self, own_id, peer_id, m=0.20, d=2.0, period=1.0, resend=0.2, msg_win=0.05, auto_check=True):
+    def __init__(self, own_id, peer_id, m=0.20, d=2.0, period=1.0, resend=0.2, msg_win=0.05, auto_check=True, continuous=False, fuse=False):
+        # continuous (review24/graphlock/limits, 3 Dec 2026): 'confirmed' only while the two estimates agree at the latest check (every change of
+        # either); a disagreement revokes it. fuse: the confirmed stream carries est_fuse(own, peer) instead of the own estimate.
         self.own_id, self.peer_id, self.m, self.d, self.period, self.resend, self.msg_win, self.auto = own_id, peer_id, m, d, period, resend, msg_win, auto_check
+        self.continuous = bool(continuous); self.fuse = bool(fuse); self.n_revoked = 0
         self.own_ep = 0; self.peer_ep = None; self.p_peer = None; self.lock_id = 0; self.log = []
         self._clear_own(); self._clear_peer(); self.last_sent = -np.inf; self.urgent = False; self.acked = True; self.ack_owed = None
     def _clear_own(self):
@@ -379,6 +390,7 @@ class PairLink:
         if self.peer_ep is not None and epoch != self.peer_ep:
             self._clear_own(); self._clear_peer(); self.status = 'none'; self.log.append((t, 'peer_epoch', None, None))
         self.peer_ep = epoch; self.p_peer = None if p is None else np.asarray(p, float)
+        if self.continuous and self.auto and self.X is not None: self.check(t)   # the peer moved: the agreement is re-checked at its new position
     def on_msg(self, msg, t):
         if msg is None or msg['drone'] != self.peer_id or msg['peer'] != self.own_id: return False
         if msg['peer_epoch'] != self.own_ep or (self.peer_ep is not None and msg['epoch'] != self.peer_ep): return False   # stale epoch
@@ -404,6 +416,11 @@ class PairLink:
     def _auto(self, t):
         if self.auto: self.check(t)
     def check(self, t):
+        if self.continuous and self.confirmed and not est_agree(self.X, self.Y, self.p_peer, self.m, self.d):
+            self.confirmed = False; self.t_conf = None; self.n_revoked += 1; self.urgent = True
+            if self.X is not None: self.status = 'provisional'
+            self.log.append((t, 'unconfirmed', 'own', self.lock_id))
+            return False
         if self.X is not None and not self.confirmed and est_agree(self.X, self.Y, self.p_peer, self.m, self.d):
             self.confirmed = True; self.t_conf = t; self.status = 'confirmed'; self.adopted = None; self.urgent = True
             self.log.append((t, 'confirmed', 'own', self.lock_id))
@@ -411,7 +428,10 @@ class PairLink:
     def output(self):
         """{'provisional': estimate or None, 'source': 'own' | 'adopted' | None, 'confirmed': estimate or None (never an adopted one)}"""
         if self.adopted is not None and not self.confirmed: return {'provisional': self.adopted, 'source': 'adopted', 'confirmed': None}
-        if self.X is not None: return {'provisional': self.X, 'source': 'own', 'confirmed': self.X if self.confirmed else None}
+        if self.X is not None:
+            c = None
+            if self.confirmed: c = est_fuse(self.X, self.Y, self.p_peer) if (self.fuse and self.Y is not None and self.p_peer is not None) else self.X
+            return {'provisional': self.X, 'source': 'own', 'confirmed': c}
         return {'provisional': None, 'source': None, 'confirmed': None}
     def message(self, t, force=False):
         """the estimate message due at t (dict for Codec.encode_est) or None."""
