@@ -188,7 +188,7 @@ Per peer `<id>`, under `relloc/peer<id>/`, while the own lock holds:
 | `relloc/status` | std_msgs/String (JSON, 1 Hz) | per peer: status, confirmed, both estimates, the relative tilt of the 6-DoF one, lock and withdraw counts |
 
 Status: `searching`; `provisional` (own lock); `confirmed` (the peer's own, independent estimate agrees with this drone's within
-`RELLOC_CONFIRM_CM` / `RELLOC_CONFIRM_DEG`, 8 cm / 1 deg, at the peer's position); `adopted` (the peer locked first and its estimate is
+`RELLOC_CONFIRM_CM` / `RELLOC_CONFIRM_DEG`, 7 cm / 1 deg, at the peer's position); `adopted` (the peer locked first and its estimate is
 shown inverted, in the status only). relloc2's rule for consumers: act on `confirmed` (`transform_confirmed`), display or seed from
 `provisional`. Graph mode has no pair protocol: there `checked` in the status `graph` takes the place of `confirmed`. The transforms are published when they change (one maintenance solve per second). `position` lags the peer
 by the packet's age (about 0.1-0.3 s); a consumer that needs the peer's current position needs its pose stream (relloc2: a 10-Hz pose +
@@ -196,15 +196,19 @@ velocity stream, or a velocity in the packet header; not part of this package).
 
 **Confirmation (pair mode; since 3 Dec 2026).** Both drones of a pair search and lock independently, and each sends its own estimate
 to the other. `RELLOC_CONFIRM_MODE=continuous` (default): the two estimates are compared at every change of either and at every new
-peer header (the peer moves, and a yaw difference grows with the distance); `confirmed` holds only while they agree within 8 cm / 1 deg
+peer header (the peer moves, and a yaw difference grows with the distance); `confirmed` holds only while they agree within 7 cm / 1 deg
 and is revoked at the first disagreement, the withdrawal of either lock or a VIO restart; it returns as soon as they agree again. `once`
 = the rule up to dc17349 (confirmed at the first agreement, then held until the own lock ends; then 20 cm / 2 deg). The maintenance
-blends each new solve into the estimate with weight `RELLOC_MAINT_WEIGHT` 0.5 (0.7 before) and withdraws the lock beyond
-`RELLOC_WITHDRAW_CM` / `_DEG` 20 cm / 2 deg (unchanged: tighter withdrawal brings more re-locks, and with them more wrong ones).
+blends each new solve into the estimate with weight `RELLOC_MAINT_WEIGHT` 0.5 (0.7 before) and withdraws the lock when a single
+solve lands farther than `RELLOC_WITHDRAW_CM` / `_DEG` 10 cm / 1 deg from it (20 cm / 2 deg before; the same maintenance serves graph
+mode's own edges; with `RELLOC_6DOF=1` the 6-DoF maintenance keeps its own 20 cm / 2 deg and weight 0.7).
 Both drones of a pair must run the same commit and settings (the confirmed stream depends on both). Tested in
 relloc2/review24/graphlock/limits (28 h of our drones' pairs both ways, round-15 whole-horizon simulator; held-out TUM-VI): share of
-the use more than 10 cm off 3.5 -> 1.5 %, more than 20 cm off 0.13 -> 0.016 %, no episode of 1 s or more over 20 cm (47 before),
-transform available 96.5 % of the locked time (99.9 % before); 10 cm instead of 8 gives 98.3 % and 1.6 / 0.015 %.
+the use more than 10 cm off 3.5 -> 1.46 %, more than 20 cm off 0.13 -> 0.016 %, no episode of 1 s or more over 20 cm (47 before),
+transform available 94.5 % of the locked time (99.9 % before) with the withdrawal at 20 cm / 2 deg; at 10 cm / 1 deg: 1.35 / 0.016 %,
+available 92.2 %, correct locks withdrawn ~117 times per hour (7 at 20 cm; a single solve lands more than 10 cm from the held estimate in
+about 3 % of correct solves: median 3.9 cm, 99th percentile 11.9 cm); TUM-VI held-out > 20 cm 0.092 -> 0.120 %. Confirmation 8 cm gives
+96.5 % and 1.53 / 0.016 %, 10 cm 98.3 % and 1.61 / 0.015 % (withdrawal 20 cm / 2 deg).
 
 The log has one JSON object per line: `own_kf` (every keyframe: pose, height above the first pose, 3-D points, floor, timing, sent or
 not), `takeoff` (the latch), `floor` (each change of the floor), `peer_kf` (every received header), `solve` (every solve: inliers,
@@ -334,9 +338,15 @@ explain 8.11), with best-guess settings: the strategy study that was to choose t
   stays `provisional`). Each drone compares its lock of B with B's own lock of it, read from B's heartbeat, at every change of either:
   within 20 cm / 2 deg at B's position (the pair protocol's test, `rule15.est_agree`) both edges are checked; a disagreement changes
   nothing. `checked` in the status `graph` (every edge on the path checked, by this or by a triangle) takes the place of `confirmed`.
-- **Paths**: the transform to every drone in the graph is composed along the least summed sigma (`RELLOC_GRAPH_PATH=sum`; `hops` = fewest
-  edges, `conf` = the best worst edge), sigma = 3 cm x clip(the lock's median yaw sigma / 0.05, 0.5, 3) + 0.25 cm per second since its last
-  refresh (an assumed model; drones drift about 3 cm in 12 s).
+- **Paths**: the transform to every drone in the graph is composed along the least summed sigma, a checked edge's sigma counting half
+  (`RELLOC_GRAPH_PATH=sum_chk`, default since 4 Dec 2026; `sum` = plain summed sigma, the default before; `hops` = fewest edges, `conf` =
+  the best worst edge), sigma = 3 cm x clip(the lock's median yaw sigma / 0.05, 0.5, 3) + 0.25 cm per second since its last refresh (an
+  assumed model; drones drift about 3 cm in 12 s). relloc2 review24/graphlock/limits (replayed three- and six-drone encounters): `sum_chk`
+  is never worse on the share more than 20 cm off and better where wrong locks occur (six drones, TUM-VI weak rule 0.42 -> 0.39 %),
+  neutral on our drones. The status `sigma` stays the plain summed sigma.
+- **Blacklist**: a drone ignores (owner, lock id) of edges a failed loop here picked (another drone's lock can only be ignored, not
+  dropped) and of locks their owner lists as dropped. A drone's entries are forgotten when its session changes: a restarted node numbers
+  its locks from 1 again (until 4 Dec 2026 the others ignored its new locks until its numbering passed the old one).
 - **Outputs**: `<prefix>/peer<k>/transform` and `transform_4dof` for every drone in the graph (own lock, adopted = another drone's lock
   inverted, or chained), `transform_6dof` for own locks, `position` at 10 Hz from the heartbeats. The status JSON adds `graph` (top 4,
   searches, updates, live edges, per drone kind / hops / checked / sigma, counters, signal per drone on ad-hoc); the log adds `graph_edge`,

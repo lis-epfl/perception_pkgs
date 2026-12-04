@@ -77,13 +77,13 @@ def config():
          'sched_block': E('RELLOC_SCHED_BLOCK', '1') == '1', 'tri_pad': int(E('RELLOC_TRI_PAD', '0')),
          # the shared-lock graph (README "Graph mode"); off by default
          'c_warm': int(E('RELLOC_C_WARM', '0')), 'event': E('RELLOC_EVENT_SHARE', '0') == '1', 'pose_late': E('RELLOC_POSE_LATE', '0') == '1', 'tx_dump': E('RELLOC_TX_DUMP', ''), 'ray_lut': E('RELLOC_RAY_LUT', '0') == '1', 'fast_side': E('RELLOC_FAST_SIDE', '0') == '1', 'fast_side_check': E('RELLOC_FAST_SIDE_CHECK', '0') == '1', 'own_early': E('RELLOC_OWN_EARLY', '0') == '1', 'event_loop': E('RELLOC_EVENT_LOOP', '0') == '1', 'intake': E('RELLOC_INTAKE', '0') == '1', 'imu_raw': E('RELLOC_IMU_RAW', '0') == '1', 'clock_file': E('RELLOC_CLOCK_FILE', ''), 'ray_lut_check': E('RELLOC_RAY_LUT_CHECK', '0') == '1', 'prep': E('RELLOC_PREP', '0') == '1',
-         'graph': E('RELLOC_GRAPH', '0') == '1', 'g_rank': E('RELLOC_GRAPH_RANK', 'auto').strip().lower(), 'g_path': E('RELLOC_GRAPH_PATH', 'sum').strip().lower(),
+         'graph': E('RELLOC_GRAPH', '0') == '1', 'g_rank': E('RELLOC_GRAPH_RANK', 'auto').strip().lower(), 'g_path': E('RELLOC_GRAPH_PATH', 'sum_chk').strip().lower(),
          'g_drop': E('RELLOC_GRAPH_DROP', 'q').strip().lower(),   # the edge a failed loop drops: q = yaw sigma / sqrt(inliers), checked counts half; sigma = the rule up to 23dc835
          # accuracy (review24/graphlock/limits, 3 Dec 2026): pair-mode confirmation limit and mode, the fused confirmed output, the maintenance
-         # blending weight and withdrawal limit (the rule up to dc17349: RELLOC_CONFIRM_CM 20, _DEG 2, _MODE once, _FUSE 0, RELLOC_MAINT_WEIGHT 0.7)
-         'conf_cm': float(E('RELLOC_CONFIRM_CM', '8')), 'conf_deg': float(E('RELLOC_CONFIRM_DEG', '1')),
+         # blending weight and withdrawal limit (the rule up to dc17349: RELLOC_CONFIRM_CM 20, _DEG 2, _MODE once, _FUSE 0, RELLOC_MAINT_WEIGHT 0.7, RELLOC_WITHDRAW_CM 20, _DEG 2)
+         'conf_cm': float(E('RELLOC_CONFIRM_CM', '7')), 'conf_deg': float(E('RELLOC_CONFIRM_DEG', '1')),
          'conf_mode': E('RELLOC_CONFIRM_MODE', 'continuous').strip().lower(), 'conf_fuse': E('RELLOC_CONFIRM_FUSE', '1') == '1',
-         'maint_w': float(E('RELLOC_MAINT_WEIGHT', '0.5')), 'wd_cm': float(E('RELLOC_WITHDRAW_CM', '20')), 'wd_deg': float(E('RELLOC_WITHDRAW_DEG', '2')),
+         'maint_w': float(E('RELLOC_MAINT_WEIGHT', '0.5')), 'wd_cm': float(E('RELLOC_WITHDRAW_CM', '10')), 'wd_deg': float(E('RELLOC_WITHDRAW_DEG', '1')),
          'g_loop_cm': float(E('RELLOC_GRAPH_LOOP_CM', '25')), 'g_loop_deg': float(E('RELLOC_GRAPH_LOOP_DEG', '2')), 'g_hyst_db': float(E('RELLOC_GRAPH_HYST_DB', '3')),
          'g_thr_dbm': E('RELLOC_GRAPH_THR_DBM', '-80').strip(), 'g_ttl': float(E('RELLOC_GRAPH_TTL_S', '10')), 'g_top': int(E('RELLOC_GRAPH_TOP', '4')),
          'g_search': int(E('RELLOC_GRAPH_SEARCH', '2')), 'g_update': int(E('RELLOC_GRAPH_UPDATE', '2')), 'hb_hz': float(E('RELLOC_HB_HZ', '10')),
@@ -104,7 +104,7 @@ def config():
     if c['graph']:
         if c['transport'] != 'ros2': raise SystemExit('RELLOC_GRAPH=1 needs RELLOC_TRANSPORT=ros2 (a keyframe subscription is the request)')
         if c['g_rank'] not in ('auto', 'id', 'rssi'): raise SystemExit(f"RELLOC_GRAPH_RANK {c['g_rank']!r}: auto, id or rssi")
-        if c['g_path'] not in ('sum', 'hops', 'conf'): raise SystemExit(f"RELLOC_GRAPH_PATH {c['g_path']!r}: sum, hops or conf")
+        if c['g_path'] not in ('sum_chk', 'sum', 'hops', 'conf'): raise SystemExit(f"RELLOC_GRAPH_PATH {c['g_path']!r}: sum_chk, sum, hops or conf")
         if c['g_drop'] not in ('q', 'sigma'): raise SystemExit(f"RELLOC_GRAPH_DROP {c['g_drop']!r}: q or sigma")
         if not (0 < c['g_loop_cm'] <= 200 and 0 < c['g_loop_deg'] <= 30 and c['g_hyst_db'] >= 0 and c['g_ttl'] > 0 and 1 <= c['hb_hz'] <= 50):
             raise SystemExit('RELLOC_GRAPH_LOOP_CM / _LOOP_DEG / _HYST_DB / _TTL_S / RELLOC_HB_HZ out of range')

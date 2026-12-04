@@ -11,6 +11,9 @@ drones' heartbeats (their edges), and, on an ad-hoc network, the signal of each 
               serves both directions. An edge lives ttl (10 s) after its last refresh (a maintenance solve that agreed). An own edge
               that is not refreshed in time is dropped (node15.drop_lock: the pair searches again when its keyframes arrive).
   graph       the drones reached through live edges; edges whose drones changed VIO epoch since are not used.
+  blacklist   (owner, lock id) of edges this drone no longer uses: the ones a failed loop here picked (another drone's edge cannot be
+              dropped, only ignored here) and the ids an owner lists as dropped. A drone's entries are forgotten when its session
+              changes (a restarted node numbers its locks from 1 again; until 4 Dec 2026 its new locks were ignored by the others).
   ranking     the drones heard in the last second; 'rssi': above the signal threshold, strongest first (signal smoothed over 1 s;
               drones without a signal reading after them), 'id': nearest drone number first (the infrastructure network gives no
               signal per drone). A drone of the current top 4 is replaced only by one stronger by more than the hysteresis.
@@ -28,8 +31,10 @@ drones' heartbeats (their edges), and, on an ad-hoc network, the signal of each 
   two-way     my lock of B and B's own lock of me (from B's heartbeat) are compared at every change of either: within 20 cm / 2 deg
               at B's position (the pair protocol's test, rule15.est_agree) both edges are checked; a disagreement changes nothing. Graph
               mode runs node15 without the pair protocol: no estimate messages, the heartbeats carry the locks.
-  paths       the transform to every drone in the graph, composed along: 'sum' least summed sigma (default), 'hops' fewest edges,
-              'conf' the path whose worst edge is best.
+  paths       the transform to every drone in the graph, composed along: 'sum_chk' least summed sigma with a checked edge's sigma
+              counted half (default since 4 Dec 2026; relloc2 review24/graphlock/limits RESULT parts 8-9: never worse on the share
+              > 20 cm off, better where wrong locks occur, neutral on our drones), 'sum' least summed sigma (the default before), 'hops'
+              fewest edges, 'conf' the path whose worst edge is best. The status 'sigma' is the plain summed sigma in every mode but 'conf'.
   sigma       of an edge on a PATH: 3 cm x clip(lock's median yaw sigma / 0.05, 0.5, 3) + 0.25 cm per second since the last refresh
               (assumed model; no longer what a failed loop goes by).
 Best-guess settings (the strategy study was paused, 30 Nov): path 'sum', loop 25 cm / 2 deg (correct drone triangles: p99 10.9 cm /
@@ -63,7 +68,7 @@ def dist3(a, b): return math.sqrt((a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2 + (a[2
 
 class Cfg:
     def __init__(self, **kw):
-        self.rank = 'id'; self.path = 'sum'; self.loop_m = 0.25; self.loop_deg = 2.0; self.hyst_db = 3.0; self.thr_dbm = -80.0
+        self.rank = 'id'; self.path = 'sum_chk'; self.path_chk_w = 0.5; self.loop_m = 0.25; self.loop_deg = 2.0; self.hyst_db = 3.0; self.thr_dbm = -80.0
         self.ttl = 10.0; self.top = 4; self.n_search = 2; self.n_update = 2; self.hb_hz = 10.0; self.hb_gap = 0.05; self.hb_live = 1.0
         self.sigma0 = 0.03; self.drift = 0.0025; self.sy_ref = 0.05; self.drop_list_s = 2.0; self.tau_sig = 1.0; self.radio_if = ''
         self.pair_m = 0.20; self.pair_deg = 2.0; self.event = False   # event: step at once on a lock / a heartbeat with changed edges
@@ -166,7 +171,7 @@ class Graph:
         self.me = me; self.nd = nd; self.c = cfg; self.log = log; self.session = session; self.rssi = rssi
         self.mac = rssi.mac if rssi is not None else b'\0' * 6
         self.heard = {}; self.top = []; self.S = []; self.U = []; self.own = {}; self.ownkey = {}; self.lid = 0
-        self.black = {}; self.dropped = {}; self.pos = (0.0, 0.0, 0.0); self.epoch = 0; self.out = {}; self.wants = None
+        self.black = {}; self.ses_of = {}; self.dropped = {}; self.pos = (0.0, 0.0, 0.0); self.epoch = 0; self.out = {}; self.wants = None
         self.t_hb = -INF; self.hb_now = False; self.cnt = collections.Counter(); self.last = {}; self.pmemo = {}; self.dirty = False
 
     # ---------------- own edges: a mirror of node15's locks
@@ -224,11 +229,15 @@ class Graph:
         self.cnt['hb_rx'] += 1; old = self.heard.get(x)
         if old is not None and (old['epoch'] != h['epoch'] or old['session'] != h['session']):
             self.log('graph_peer_epoch', peer=x, epoch=h['epoch'], session=h['session'])
+        if self.ses_of.get(x, h['session']) != h['session']:   # restarted node: its lock ids start again at 1, forget its old ones
+            for k in [k for k in self.black if k[0] == x]: del self.black[k]
+            self.cnt['black_cleared'] += 1
+        self.ses_of[x] = h['session']
         E = {}
         for e in h['edges']:
             eid = (x, e['lid'])
             if eid in self.black: continue
-            chk = e['checked'] or (old is not None and eid in old['edges'] and old['edges'][eid].checked)
+            chk = e['checked'] or (old is not None and old['session'] == h['session'] and eid in old['edges'] and old['edges'][eid].checked)
             E[eid] = Edge(x, e['peer'], e['X'], t - e['age_made'], t - e['age_ref'], e['sy'], eid, chk, h['epoch'], e['pep'], e['ninl'])
         for lid in h['dropped']: self.black.setdefault((x, lid), t)
         if old is None or old['epoch'] != h['epoch'] or old['session'] != h['session'] or {k: e.X for k, e in E.items()} != {k: e.X for k, e in old['edges'].items()}:
@@ -279,6 +288,7 @@ class Graph:
         mode = self.c.path
         if mode == 'hops': key = lambda k, e: (k[0] + 1, k[1] + self.sigma(e, t))
         elif mode == 'conf': key = lambda k, e: (max(k[0], self.sigma(e, t)), k[1] + 1)
+        elif mode == 'sum_chk': key = lambda k, e: (k[0] + self.sigma(e, t) * (self.c.path_chk_w if e.checked else 1.0), k[1] + 1)
         else: key = lambda k, e: (k[0] + self.sigma(e, t), k[1] + 1)
         z = (0, 0.0) if mode == 'hops' else (0.0, 0)
         best = {self.me: z}; prev = {self.me: None}; pq = [(z, self.me)]
@@ -295,7 +305,7 @@ class Graph:
             while prev[v] is not None: u, e = prev[v]; path.append((u, v, e)); v = u
             path.reverse(); X = (0.0, 0.0, 0.0, 0.0)
             for (u, v, e) in path: X = x_compose(X, e.X_from(v, u))
-            out[y] = (X, [e for (_, _, e) in path], best[y][1] if mode == 'hops' else best[y][0])
+            out[y] = (X, [e for (_, _, e) in path], best[y][0] if mode in ('sum', 'conf') else float(sum(self.sigma(e, t) for (_, _, e) in path)))
         return out
 
     def check_loops(self, t):
@@ -373,7 +383,7 @@ class Graph:
         out = {}
         for y, (X, path, cost) in P.items():
             kind = 'own' if (len(path) == 1 and path[0].a == self.me) else ('adopted' if len(path) == 1 else 'chained')
-            out[y] = {'X': X, 'hops': len(path), 'kind': kind, 'checked': all(e.checked for e in path), 'sigma': float(cost) if c.path != 'hops' else float(sum(self.sigma(e, t) for e in path)),
+            out[y] = {'X': X, 'hops': len(path), 'kind': kind, 'checked': all(e.checked for e in path), 'sigma': float(cost),
                       'edges': [list(e.eid) for e in path]}
             key = (kind, len(path), out[y]['checked'], tuple(round(v, 3) for v in X))
             if self.last.get(y) != key: self.last[y] = key; changed.append(y)

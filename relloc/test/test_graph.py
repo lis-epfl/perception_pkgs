@@ -127,6 +127,29 @@ def main():
         e43 = G.Edge(4, 3, true_X(W, 4, 3), 9.0, 9.0, 0.05, (4, 1), False, 0, 0); g.heard[4]['edges'][(4, 1)] = e43
         g.step(9.0, P[0], 0)
         check(f"path rule '{mode}': {'the fresh 2-edge chain' if want == 2 else 'the direct (stale) edge'}", g.out[3]['hops'] == want, g.out[3])
+    # 'sum_chk' (default since 4 Dec 2026): a checked edge's sigma counts half. Two routes 0 -> 3: direct (fresh, sy 0.075: 4.5 cm) or via
+    # 4 (two fresh good locks: 3 + 3 cm). Unchecked, 'sum' and 'sum_chk' take the direct edge; with both chain edges checked (1.5 + 1.5 cm)
+    # 'sum_chk' takes the chain, 'sum' still the direct one; the status sigma stays the plain sum (6 cm).
+    for mode, chk, want in (('sum', False, 1), ('sum_chk', False, 1), ('sum', True, 1), ('sum_chk', True, 2)):
+        n = FakeNode(); g, _ = mkgraph(0, n, path=mode)
+        n.lock(3, true_X(W, 0, 3), 9.0, sy=0.075); n.lock(4, true_X(W, 0, 4), 9.0)
+        g.heard[4] = {'t': 9.0, 'epoch': 0, 'session': 1004, 'pos': P[4], 'mac': b'\0' * 6, 'edges': {}, 'S': [], 'U': []}   # 3 not heard: no loop test
+        e43 = G.Edge(4, 3, true_X(W, 4, 3), 9.0, 9.0, 0.05, (4, 1), chk, 0, 0); g.heard[4]['edges'][(4, 1)] = e43
+        g.sync_own(9.0); g.own[4].checked = chk
+        g.step(9.0, P[0], 0)
+        check(f"path rule '{mode}', chain edges {'checked' if chk else 'unchecked'}: {'the 2-edge chain' if want == 2 else 'the direct edge'}"
+              + (' (status sigma = plain sum 6 cm)' if want == 2 else ''), g.out[3]['hops'] == want and (want == 1 or abs(g.out[3]['sigma'] - 0.06) < 1e-6), g.out[3])
+    check("default path rule is 'sum_chk'", G.Cfg().path == 'sum_chk', G.Cfg().path)
+    # blacklist and a restarted node: drone 1's lock id 1 is dropped (blacklisted here); drone 1 restarts (new session) and numbers its
+    # first new lock 1 again: that lock is used (before 4 Dec 2026 it was ignored); the same session keeps the entry
+    n = FakeNode(); g, _ = mkgraph(0, n)
+    ed = lambda lid, t: [(2, 0, lid, true_X(W, 1, 2), t - 0.5, t - 0.2, 0.05, False, 300)]   # made / last refresh: absolute times
+    g.on_heartbeat(G.encode_hb(1, 0, 501, 10.0, P[1], b'\0' * 6, ed(1, 10.0), [], [], []), 10.0); a1 = (1, 1) in g.live_edges(10.0)
+    g.on_heartbeat(G.encode_hb(1, 0, 501, 10.5, P[1], b'\0' * 6, [], [1], [], []), 10.5); b1 = (1, 1) in g.black
+    g.on_heartbeat(G.encode_hb(1, 0, 501, 11.0, P[1], b'\0' * 6, ed(1, 11.0), [], [], []), 11.0); c1 = (1, 1) not in g.live_edges(11.0)
+    g.on_heartbeat(G.encode_hb(1, 0, 502, 40.0, P[1], b'\0' * 6, ed(1, 40.0), [], [], []), 40.0); d1 = (1, 1) in g.live_edges(40.0) and (1, 1) not in g.black
+    check('blacklist: a dropped id stays ignored in the same session; after the owner restarts (new session) its new lock 1 is used',
+          a1 and b1 and c1 and d1 and g.cnt['black_cleared'] == 1, (a1, b1, c1, d1, dict(g.cnt)))
     # expiry: an own edge not refreshed for ttl is dropped through node15
     n = FakeNode(); g, _ = mkgraph(0, n, ttl=10.0); n.lock(1, true_X(W, 0, 1), 0.0)
     g.heard[1] = {'t': 10.5, 'epoch': 0, 'session': 1001, 'pos': P[1], 'mac': b'\0' * 6, 'edges': {}, 'S': [], 'U': []}
