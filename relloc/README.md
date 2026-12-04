@@ -302,8 +302,10 @@ the keyframe was decoded; `dup`, `stale`, `bad`).
 
 ## Graph mode (RELLOC_GRAPH=1)
 
-Off by default: with `RELLOC_GRAPH=0` the node behaves as before (every drone subscribes to every other drone's keyframes and searches
-every peer). With `RELLOC_GRAPH=1` (and `RELLOC_TRANSPORT=ros2`) each drone runs the shared-lock graph decided on 17-18 Nov 2026 (relloc2
+On by default since 4 Dec 2026 (`RELLOC_GRAPH=1`, needs `RELLOC_TRANSPORT=ros2`, the default transport). `RELLOC_GRAPH=0` = pair mode,
+the default before: every drone subscribes to every other drone's keyframes, searches every peer, and the pair protocol gives
+`confirmed` / `transform_confirmed` (graph mode: `transform_confirmed` while every edge on the path is checked, see Two-way check). In graph mode
+each drone runs the shared-lock graph decided on 17-18 Nov 2026 (relloc2
 explain 8.11), with best-guess settings: the strategy study that was to choose them was paused (30 Nov).
 
 - **Topics** (in `RELLOC_ROS_DOMAIN`): `/relloc/ctl/d<id>` carries the calibration (once per second) and the heartbeat, and every drone
@@ -336,8 +338,10 @@ explain 8.11), with best-guess settings: the strategy study that was to choose t
   scores (`q`) and checked marks (`chk`).
 - **Two-way check** without messages: graph mode runs node15 without the pair protocol (no 60-B estimate messages; the per-peer status
   stays `provisional`). Each drone compares its lock of B with B's own lock of it, read from B's heartbeat, at every change of either:
-  within 20 cm / 2 deg at B's position (the pair protocol's test, `rule15.est_agree`) both edges are checked; a disagreement changes
-  nothing. `checked` in the status `graph` (every edge on the path checked, by this or by a triangle) takes the place of `confirmed`.
+  within `RELLOC_CONFIRM_CM` / `_DEG` (7 cm / 1 deg, the pair-mode confirmation limit; 20 cm / 2 deg until 4 Dec 2026) at B's position
+  (the pair protocol's test, `rule15.est_agree`) both edges are checked; a disagreement changes
+  nothing. `checked` in the status `graph` (every edge on the path checked, by this or by a triangle) takes the place of `confirmed`,
+  and `transform_confirmed` carries the graph's transform while it is checked (at once, then at 5 Hz; since 4 Dec 2026).
 - **Paths**: the transform to every drone in the graph is composed along the least summed sigma, a checked edge's sigma counting half
   (`RELLOC_GRAPH_PATH=sum_chk`, default since 4 Dec 2026; `sum` = plain summed sigma, the default before; `hops` = fewest edges, `conf` =
   the best worst edge), sigma = 3 cm x clip(the lock's median yaw sigma / 0.05, 0.5, 3) + 0.25 cm per second since its last refresh (an
@@ -407,7 +411,7 @@ recordings stamp the arrival, 39-47 ms after the exposure). Also: how long after
 | the same drones, session s2 | 878 ms | 419 ms | 2 / 2 |
 | one node beside the flight VIO + a recorded peer | 1009 ms [890-1127] | 312 ms [242-366] | 2 / 18 |
 | three drones, flight-like, per pair | 1492 ms [1381-1785] | 419 ms [268-550] | 6 / 12 pairs |
-| two nodes, PAIR mode (`RELLOC_GRAPH=0`, the node's default): each drone's own lock of the other | 1234 ms [1139-1440] | 470 ms [385-553] | 3 / 3 (6 locks each) |
+| two nodes, PAIR mode (`RELLOC_GRAPH=0`; the node's default until 4 Dec 2026): each drone's own lock of the other | 1234 ms [1139-1440] | 470 ms [385-553] | 3 / 3 (6 locks each) |
 | the same, whole flight | 1205 ms [1146-1264] | 497 ms [487-508] | 1 / 1 |
 | one node beside the flight VIO + a recorded peer, PAIR mode | 1129 ms (against a fast recorded peer) | 337 ms [322-340] | 1 / 3 |
 

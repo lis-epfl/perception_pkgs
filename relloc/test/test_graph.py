@@ -189,6 +189,10 @@ def main():
           n1 == 1 and len([1 for k, d in lA if k == 'graph_pair']) == 2 and gA.own[1].checked, (n1, [d for k, d in lA if k == 'graph_pair']))
     nA, nB, gA, lA, gB = pair(0.0, 2.5)
     check('two-way: 2.5 deg of yaw apart -> not checked', not gA.own[1].checked and gA.cnt['pair_disagree'] == 1, gA.cnt)
+    nA, nB, gA, lA, gB = pair(0.10, 0.0)
+    check('two-way: 10 cm apart -> not checked (limit 7 cm / 1 deg since 4 Dec 2026, the pair-mode confirmation)', not gA.own[1].checked and gA.cnt['pair_disagree'] == 1, gA.cnt)
+    nA, nB, gA, lA, gB = pair(0.0, 1.5)
+    check('two-way: 1.5 deg of yaw apart -> not checked', not gA.own[1].checked and gA.cnt['pair_disagree'] == 1, gA.cnt)
 
     # event sharing (RELLOC_EVENT_SHARE): a heartbeat whose edges changed marks the graph dirty (the node steps at once); a new own lock is
     # announced at once even right after a periodic heartbeat; without it the 50-ms gap holds

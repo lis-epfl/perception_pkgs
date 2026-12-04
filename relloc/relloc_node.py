@@ -23,9 +23,10 @@ Outputs (prefix RELLOC_TOPIC, default relloc):
   <prefix>/status                    std_msgs/String, JSON, 1 Hz: per peer status (searching / provisional / confirmed / adopted), counts
   Transforms are published only while the own lock holds (status provisional or confirmed); 'confirmed' = the peer's own independent
   estimate agrees (20 cm / 2 deg). A consumer should act on confirmed only (DEPLOY_CONFIG of relloc2).
-  Graph mode (RELLOC_GRAPH=1, README "Graph mode"): transforms for every drone in the graph (own lock, adopted, chained); no pair
+  Graph mode (RELLOC_GRAPH=1, the default since 4 Dec 2026; README "Graph mode"): transforms for every drone in the graph (own lock, adopted, chained); no pair
   protocol, so the per-peer status stays provisional: the status JSON's graph.peers.<k>.checked (every edge on the path checked by
-  two-way agreement through the heartbeats or by a passed triangle) takes the place of confirmed.
+  two-way agreement through the heartbeats, within RELLOC_CONFIRM_CM / _DEG, or by a passed triangle) takes the place of confirmed, and
+  since 4 Dec 2026 transform_confirmed carries the graph's transform while it is checked (at once and at 5 Hz).
   RELLOC_LOG_DIR/relloc_<id>_<time>.jsonl: every own keyframe, received header, solve, lock, withdraw and output change (for grading).
 Settings: environment variables, see config/relloc.env and README.md. `python3 relloc_node.py --check` prints them and exits."""
 import os, sys, json, time, threading, collections, signal, math, random
@@ -75,9 +76,9 @@ def config():
          'kf_hz': float(E('RELLOC_KF_HZ', '4')), 'pipe': E('RELLOC_PIPELINE', '1') == '1', 'nflight': int(E('RELLOC_NFLIGHT', '3')), 'cproc': E('RELLOC_C_PROC', '1') == '1',
          'rx_sprio': int(E('RELLOC_RX_STREAM_PRIO', '-1')), 'nearest': E('RELLOC_NEAREST_FIRST', '1') == '1', 'near_inl': int(E('RELLOC_NEAREST_MIN_INL', '8')),
          'sched_block': E('RELLOC_SCHED_BLOCK', '1') == '1', 'tri_pad': int(E('RELLOC_TRI_PAD', '0')),
-         # the shared-lock graph (README "Graph mode"); off by default
+         # the shared-lock graph (README "Graph mode"); ON by default since 4 Dec 2026 (RELLOC_GRAPH=0 = pair mode, the default before)
          'c_warm': int(E('RELLOC_C_WARM', '0')), 'event': E('RELLOC_EVENT_SHARE', '0') == '1', 'pose_late': E('RELLOC_POSE_LATE', '0') == '1', 'tx_dump': E('RELLOC_TX_DUMP', ''), 'ray_lut': E('RELLOC_RAY_LUT', '0') == '1', 'fast_side': E('RELLOC_FAST_SIDE', '0') == '1', 'fast_side_check': E('RELLOC_FAST_SIDE_CHECK', '0') == '1', 'own_early': E('RELLOC_OWN_EARLY', '0') == '1', 'event_loop': E('RELLOC_EVENT_LOOP', '0') == '1', 'intake': E('RELLOC_INTAKE', '0') == '1', 'imu_raw': E('RELLOC_IMU_RAW', '0') == '1', 'clock_file': E('RELLOC_CLOCK_FILE', ''), 'ray_lut_check': E('RELLOC_RAY_LUT_CHECK', '0') == '1', 'prep': E('RELLOC_PREP', '0') == '1',
-         'graph': E('RELLOC_GRAPH', '0') == '1', 'g_rank': E('RELLOC_GRAPH_RANK', 'auto').strip().lower(), 'g_path': E('RELLOC_GRAPH_PATH', 'sum_chk').strip().lower(),
+         'graph': E('RELLOC_GRAPH', '1') == '1', 'g_rank': E('RELLOC_GRAPH_RANK', 'auto').strip().lower(), 'g_path': E('RELLOC_GRAPH_PATH', 'sum_chk').strip().lower(),
          'g_drop': E('RELLOC_GRAPH_DROP', 'q').strip().lower(),   # the edge a failed loop drops: q = yaw sigma / sqrt(inliers), checked counts half; sigma = the rule up to 23dc835
          # accuracy (review24/graphlock/limits, 3 Dec 2026): pair-mode confirmation limit and mode, the fused confirmed output, the maintenance
          # blending weight and withdrawal limit (the rule up to dc17349: RELLOC_CONFIRM_CM 20, _DEG 2, _MODE once, _FUSE 0, RELLOC_MAINT_WEIGHT 0.7, RELLOC_WITHDRAW_CM 20, _DEG 2)
@@ -590,6 +591,7 @@ def main():
             P['transform_6dof'].publish(tf_msg(y, s['e6'][:9].reshape(3, 3), s['e6'][9:12], t))
             if C['six']: prim = (s['e6'][:9].reshape(3, 3), s['e6'][9:12])
         P['transform'].publish(tf_msg(y, *prim, t))
+        if o['checked']: P['transform_confirmed'].publish(tf_msg(y, R4, t4, t))   # since 4 Dec 2026: every edge on the path checked (then also at 5 Hz, graph_step)
         log('output_graph', peer=y, route=o['kind'], hops=o['hops'], checked=o['checked'], sigma=o['sigma'], X=list(X), edges=o['edges'])
     def publish_position(pid, h, t_now=None):
         if GR is not None: return   # graph mode: positions from the heartbeats (10 Hz), on_hb()
@@ -707,7 +709,8 @@ def main():
             elif C['g_rank'] == 'rssi': print('[relloc] WARNING: RELLOC_GRAPH_RANK=rssi but no ad-hoc (IBSS) interface: drones ranked by number', flush=True)
         GR = GRM.Graph(C['id'], nd, GRM.Cfg(rank='rssi' if rssi is not None else 'id', path=C['g_path'], loop_m=C['g_loop_cm'] / 100.0, loop_deg=C['g_loop_deg'],
                                             hyst_db=C['g_hyst_db'], thr_dbm=C['g_thr_dbm'], ttl=C['g_ttl'], top=C['g_top'], n_search=C['g_search'],
-                                            n_update=C['g_update'], hb_hz=C['hb_hz'], event=C['event'], drop=C['g_drop']), log, SESSION, rssi)
+                                            n_update=C['g_update'], hb_hz=C['hb_hz'], event=C['event'], drop=C['g_drop'],
+                                            pair_m=C['conf_cm'] / 100.0, pair_deg=C['conf_deg']), log, SESSION, rssi)   # two-way check = the pair-mode confirmation limit
         log('graph', rank='rssi (' + rssi.ifname + ')' if rssi is not None else 'drone number', mac=rssi.mac.hex() if rssi is not None else None)
         print(f"[relloc] graph mode: drones ranked by {'signal on ' + rssi.ifname if rssi is not None else 'drone number'}, path {C['g_path']}, loop {C['g_loop_cm']:g} cm / {C['g_loop_deg']:g} deg (a failed loop drops by {C['g_drop']}), heartbeat {C['hb_hz']:g} Hz (version {GRM.VER})", flush=True)
     def on_hb(g, t):
@@ -833,6 +836,10 @@ def main():
             if hb is not None: tx.send([hb])
             if wants is not None: tx.set_wants(wants)
             for y in changed: publish_graph(y, t)
+            if t - T.get('gconf', -1e9) >= 0.2:   # transform_confirmed at 5 Hz while the path is all checked, as pair mode does while confirmed
+                T['gconf'] = t
+                for y, o in GR.out.items():
+                    if o['checked'] and y not in changed: pub_for(y)['transform_confirmed'].publish(tf_msg(y, Rz(o['X'][0]), np.array(o['X'][1:4]), t))
     def receiver_step(T):
         if True:
             t = now(); busy = False

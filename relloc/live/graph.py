@@ -28,8 +28,9 @@ drones' heartbeats (their edges), and, on an ad-hoc network, the signal of each 
               the maintenance and this class). The yaw sigma is the median of the lock's solves, the inliers the largest count
               among them; an unknown yaw sigma counts as the reference 0.05; when an inlier count is unknown the three edges are
               compared on the yaw sigma alone. Cfg.drop 'sigma' = the rule up to 23dc835 (the largest path sigma, below).
-  two-way     my lock of B and B's own lock of me (from B's heartbeat) are compared at every change of either: within 20 cm / 2 deg
-              at B's position (the pair protocol's test, rule15.est_agree) both edges are checked; a disagreement changes nothing. Graph
+  two-way     my lock of B and B's own lock of me (from B's heartbeat) are compared at every change of either: within 7 cm / 1 deg
+              (the node passes RELLOC_CONFIRM_CM / _DEG, pair mode's confirmation limit; 20 cm / 2 deg until 4 Dec 2026) at B's position
+              (the pair protocol's test, rule15.est_agree) both edges are checked; a disagreement changes nothing. Graph
               mode runs node15 without the pair protocol: no estimate messages, the heartbeats carry the locks.
   paths       the transform to every drone in the graph, composed along: 'sum_chk' least summed sigma with a checked edge's sigma
               counted half (default since 4 Dec 2026; relloc2 review24/graphlock/limits RESULT parts 8-9: never worse on the share
@@ -71,7 +72,7 @@ class Cfg:
         self.rank = 'id'; self.path = 'sum_chk'; self.path_chk_w = 0.5; self.loop_m = 0.25; self.loop_deg = 2.0; self.hyst_db = 3.0; self.thr_dbm = -80.0
         self.ttl = 10.0; self.top = 4; self.n_search = 2; self.n_update = 2; self.hb_hz = 10.0; self.hb_gap = 0.05; self.hb_live = 1.0
         self.sigma0 = 0.03; self.drift = 0.0025; self.sy_ref = 0.05; self.drop_list_s = 2.0; self.tau_sig = 1.0; self.radio_if = ''
-        self.pair_m = 0.20; self.pair_deg = 2.0; self.event = False   # event: step at once on a lock / a heartbeat with changed edges
+        self.pair_m = 0.07; self.pair_deg = 1.0; self.event = False   # event: step at once on a lock / a heartbeat with changed edges
         self.drop = 'q'; self.chk_w = 0.5                             # the edge a failed loop drops: 'q' (see loops above) or 'sigma'
         for k, v in kw.items():
             if not hasattr(self, k): raise AttributeError(k)
