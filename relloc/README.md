@@ -331,7 +331,7 @@ explain 8.11), with best-guess settings: the strategy study that was to choose t
   search timeout, cooldown or rotation. An update of a member I hold no lock on is a 1-Hz search that may lock it. Maintenance takes any
   peer keyframe at least 0.75 s after the previous one (a 1-Hz stream arrives at any phase; node15 `maint_free`).
 - **Loops** are checked after use: every triangle of live edges with an unchecked edge, residual at the three drones' positions
-  <= `RELLOC_GRAPH_LOOP_CM` (25) and <= `RELLOC_GRAPH_LOOP_DEG` (2): its edges are checked; otherwise ONE edge is dropped (an own lock
+  <= `RELLOC_GRAPH_LOOP_CM` (20; 25 until 4 Dec 2026) and <= `RELLOC_GRAPH_LOOP_DEG` (2): its edges are checked; otherwise ONE edge is dropped (an own lock
   with node15 `drop_lock`, another drone's ignored from then on). Which one (`RELLOC_GRAPH_DROP=q`, the default since 2 Dec 2026): the
   edge with the largest yaw sigma / sqrt(inliers), an edge that is already checked counting half. The yaw sigma is the median of the
   lock's solves, the inliers the largest count among them; the three edges are compared on the yaw sigma alone when an inlier count is
@@ -372,7 +372,9 @@ explain 8.11), with best-guess settings: the strategy study that was to choose t
   agree are checked and a triangle of checked edges is not tested (two look-alike locks agree); a two-way disagreement changes nothing.
 - **Why these settings**: path `sum`: one lock beats a chain of two (2.4 vs 4.1 cm in the graph study) and it weighs freshness; loop
   25 cm / 2 deg: correct drone triangles reach 10.9 cm / 0.57 deg at p99 (graph study Table 3), the margin covers 10 s of unrefreshed drift,
-  and the gross wrong locks (0.7-1.9 m look-alikes) are far above; hysteresis 3 dB: heading alone moves the signal 3-6 dB (18 Nov bench);
+  and the gross wrong locks (0.7-1.9 m look-alikes) are far above; 20 cm / 2 deg since 4 Dec 2026, provisional until the tightening study
+  (relloc2 review24/graphlock/limits/loopcut): a passed triangle now feeds `transform_confirmed`, and in the replays correct triangles
+  reach 11.6 cm at p99 on our drones (largest 18 cm), 9.2 cm on TUM-VI (15 cm), 15.6 cm on EuRoC (20.5 cm); hysteresis 3 dB: heading alone moves the signal 3-6 dB (18 Nov bench);
   threshold -80 dBm: the bench links at 2-6 m were -62 to -73 dBm.
 - `RELLOC_LOCAL_LOCALHOST=1` (with its own `RELLOC_ROS_DOMAIN`): the node's own ROS 2 context is localhost-only, its radio context is not, so
   only relloc's radio part announces itself on the radio. Not tested with the flight stack.

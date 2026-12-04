@@ -86,7 +86,7 @@ def config():
          'conf_cm': float(E('RELLOC_CONFIRM_CM', '7')), 'conf_deg': float(E('RELLOC_CONFIRM_DEG', '1')),
          'conf_mode': E('RELLOC_CONFIRM_MODE', 'continuous').strip().lower(), 'conf_fuse': E('RELLOC_CONFIRM_FUSE', '1') == '1',
          'maint_w': float(E('RELLOC_MAINT_WEIGHT', '0.5')), 'wd_cm': float(E('RELLOC_WITHDRAW_CM', '10')), 'wd_deg': float(E('RELLOC_WITHDRAW_DEG', '1')),
-         'g_loop_cm': float(E('RELLOC_GRAPH_LOOP_CM', '25')), 'g_loop_deg': float(E('RELLOC_GRAPH_LOOP_DEG', '2')), 'g_hyst_db': float(E('RELLOC_GRAPH_HYST_DB', '3')),
+         'g_loop_cm': float(E('RELLOC_GRAPH_LOOP_CM', '20')), 'g_loop_deg': float(E('RELLOC_GRAPH_LOOP_DEG', '2')), 'g_hyst_db': float(E('RELLOC_GRAPH_HYST_DB', '3')),
          'g_thr_dbm': E('RELLOC_GRAPH_THR_DBM', '-80').strip(), 'g_ttl': float(E('RELLOC_GRAPH_TTL_S', '10')), 'g_top': int(E('RELLOC_GRAPH_TOP', '4')),
          'g_search': int(E('RELLOC_GRAPH_SEARCH', '2')), 'g_update': int(E('RELLOC_GRAPH_UPDATE', '2')), 'hb_hz': float(E('RELLOC_HB_HZ', '10')),
          'radio_if': E('RELLOC_RADIO_IF', '').strip(), 'local_lo': E('RELLOC_LOCAL_LOCALHOST', '0') == '1'}

@@ -45,7 +45,8 @@ drones' heartbeats (their edges), and, on an ad-hoc network, the signal of each 
   sigma       of an edge on a PATH: 3 cm x clip(lock's median yaw sigma / 0.05, 0.5, 3) + 0.25 cm per second since the last refresh
               (assumed model; no longer what a failed loop goes by).
 Best-guess settings (the strategy study was paused, 30 Nov): path 'sum', loop 25 cm / 2 deg (correct drone triangles: p99 10.9 cm /
-0.57 deg, graph study Table 3; margin for 10 s of unrefreshed drift), hysteresis 3 dB (heading alone moves the signal 3-6 dB), signal
+0.57 deg, graph study Table 3; margin for 10 s of unrefreshed drift; 20 cm / 2 deg since 4 Dec 2026, provisional: a passed triangle now
+feeds transform_confirmed; correct triangles in the replays: our drones p99 11.6 cm, largest 18 cm), hysteresis 3 dB (heading alone moves the signal 3-6 dB), signal
 threshold -80 dBm (bench links at 2-6 m: -62 to -73 dBm)."""
 import math, heapq, struct, subprocess, threading, time, re, collections, os
 import numpy as np
@@ -75,7 +76,7 @@ def dist3(a, b): return math.sqrt((a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2 + (a[2
 
 class Cfg:
     def __init__(self, **kw):
-        self.rank = 'id'; self.path = 'sum_chk'; self.path_chk_w = 0.5; self.loop_m = 0.25; self.loop_deg = 2.0; self.hyst_db = 3.0; self.thr_dbm = -80.0
+        self.rank = 'id'; self.path = 'sum_chk'; self.path_chk_w = 0.5; self.loop_m = 0.20; self.loop_deg = 2.0; self.hyst_db = 3.0; self.thr_dbm = -80.0
         self.ttl = 10.0; self.top = 4; self.n_search = 2; self.n_update = 2; self.hb_hz = 10.0; self.hb_gap = 0.05; self.hb_live = 1.0
         self.sigma0 = 0.03; self.drift = 0.0025; self.sy_ref = 0.05; self.drop_list_s = 2.0; self.tau_sig = 1.0; self.radio_if = ''
         self.pair_m = 0.07; self.pair_deg = 1.0; self.pair_period = 1.0; self.event = False   # event: step at once on a lock / a heartbeat with changed edges
