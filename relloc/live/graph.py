@@ -6,7 +6,8 @@ drones' heartbeats (their edges), and, on an ad-hoc network, the signal of each 
   heartbeat   10 Hz on the control topic, and at once (>= 50 ms apart; no spacing with Cfg.event) when an own edge is made, refreshed or dropped: drone, VIO epoch,
               session, position in its own VIO world, its radio MAC, its live edges (peer, peer epoch, lock id, 4-DoF X, ages of
               making and last refresh, yaw sigma, checked, inliers), the lock ids it dropped in the last 2 s, its searches and
-              updates. Version 2 since the inliers were added (2 Dec 2026): a drone on an older commit ignores it, and is ignored.
+              updates. Version 3 since 4 Dec 2026 (checked byte 0 / 1 / 2, 2 = two-way disagreement; version 2 = inliers added, 2 Dec 2026):
+              a drone on an older commit ignores it, and is ignored.
   edges       a lock is an edge, used at once by every drone that hears it (no waiting state, no reverse-lock confirmation); one lock
               serves both directions. An edge lives ttl (10 s) after its last refresh (a maintenance solve that agreed). An own edge
               that is not refreshed in time is dropped (node15.drop_lock: the pair searches again when its keyframes arrive).
@@ -30,8 +31,13 @@ drones' heartbeats (their edges), and, on an ad-hoc network, the signal of each 
               compared on the yaw sigma alone. Cfg.drop 'sigma' = the rule up to 23dc835 (the largest path sigma, below).
   two-way     my lock of B and B's own lock of me (from B's heartbeat) are compared at every change of either: within 7 cm / 1 deg
               (the node passes RELLOC_CONFIRM_CM / _DEG, pair mode's confirmation limit; 20 cm / 2 deg until 4 Dec 2026) at B's position
-              (the pair protocol's test, rule15.est_agree) both edges are checked; a disagreement changes nothing. Graph
-              mode runs node15 without the pair protocol: no estimate messages, the heartbeats carry the locks.
+              (the pair protocol's test, rule15.est_agree). Continuous since 4 Dec 2026, as pair mode's confirmation: re-checked at
+              every change of either lock and at least every Cfg.pair_period (1 s, at B's latest position); each drone decides
+              its OWN edge: agreement checks it, a disagreement makes it 'bad' (unchecked, and a passed triangle cannot check it)
+              until they agree again; when B's lock of me goes, the two-way part of my edge's mark goes with it (a triangle's mark
+              stays). The heartbeat's checked byte: 0 unchecked, 1 checked, 2 two-way disagreement; a receiver drops its own
+              triangle mark on an edge whose owner revokes it (1 -> 0 or 2). Graph mode runs node15 without the pair protocol: no
+              estimate messages, the heartbeats carry the locks.
   paths       the transform to every drone in the graph, composed along: 'sum_chk' least summed sigma with a checked edge's sigma
               counted half (default since 4 Dec 2026; relloc2 review24/graphlock/limits RESULT parts 8-9: never worse on the share
               > 20 cm off, better where wrong locks occur, neutral on our drones), 'sum' least summed sigma (the default before), 'hops'
@@ -44,9 +50,9 @@ threshold -80 dBm (bench links at 2-6 m: -62 to -73 dBm)."""
 import math, heapq, struct, subprocess, threading, time, re, collections, os
 import numpy as np
 INF = float('inf')
-MAGIC = b'RH'; VER = 2                     # 2: the edge record carries the inliers (35 B, was 33 B)
+MAGIC = b'RH'; VER = 3                     # 2: the edge record carries the inliers (35 B, was 33 B); 3: checked byte 0 / 1 / 2 (2 = two-way disagreement)
 HDR = struct.Struct('<2sBBBBIdfff6sB')     # magic, version, drone, VIO epoch (mod 256), flags, session, time, position x y z, MAC, edges
-EDG = struct.Struct('<BBHfffffffBH')       # peer, peer epoch, lock id, yaw deg, x, y, z, age made, age refresh, yaw sigma, checked, inliers
+EDG = struct.Struct('<BBHfffffffBH')       # peer, peer epoch, lock id, yaw deg, x, y, z, age made, age refresh, yaw sigma, checked (0/1/2), inliers
 
 
 # ------------------------------------------------------------------ 4-DoF transforms X = (yaw_deg, x, y, z): p_A = Rz(yaw) p_B + t
@@ -72,7 +78,7 @@ class Cfg:
         self.rank = 'id'; self.path = 'sum_chk'; self.path_chk_w = 0.5; self.loop_m = 0.25; self.loop_deg = 2.0; self.hyst_db = 3.0; self.thr_dbm = -80.0
         self.ttl = 10.0; self.top = 4; self.n_search = 2; self.n_update = 2; self.hb_hz = 10.0; self.hb_gap = 0.05; self.hb_live = 1.0
         self.sigma0 = 0.03; self.drift = 0.0025; self.sy_ref = 0.05; self.drop_list_s = 2.0; self.tau_sig = 1.0; self.radio_if = ''
-        self.pair_m = 0.07; self.pair_deg = 1.0; self.event = False   # event: step at once on a lock / a heartbeat with changed edges
+        self.pair_m = 0.07; self.pair_deg = 1.0; self.pair_period = 1.0; self.event = False   # event: step at once on a lock / a heartbeat with changed edges
         self.drop = 'q'; self.chk_w = 0.5                             # the edge a failed loop drops: 'q' (see loops above) or 'sigma'
         for k, v in kw.items():
             if not hasattr(self, k): raise AttributeError(k)
@@ -80,10 +86,15 @@ class Cfg:
 
 
 class Edge:
-    __slots__ = ('a', 'b', 'X', 'made', 'ref', 'sy', 'eid', 'checked', 'ea', 'eb', 'ninl')
+    __slots__ = ('a', 'b', 'X', 'made', 'ref', 'sy', 'eid', 'checked', 'ea', 'eb', 'ninl', 'chk2', 'chkL', 'bad', 'flag')
     def __init__(self, a, b, X, made, ref, sy, eid, checked, ea, eb, ninl=0):
-        self.a, self.b, self.X, self.made, self.ref, self.sy, self.eid, self.checked, self.ea, self.eb = a, b, tuple(float(v) for v in X), made, ref, sy, eid, checked, ea, eb
+        self.a, self.b, self.X, self.made, self.ref, self.sy, self.eid, self.checked, self.ea, self.eb = a, b, tuple(float(v) for v in X), made, ref, sy, eid, bool(checked), ea, eb
         self.ninl = int(ninl) if ninl and ninl == ninl else 0     # inliers of the lock (the largest count among its solves); 0 = unknown
+        # marks: chk2 two-way agreement (own edge: my latest comparison; another drone's edge: its owner says checked), chkL a passed
+        # triangle here, bad the two-way disagrees (own: mine; another's: its owner's byte 2); checked = (chk2 or chkL) and not bad
+        self.chk2 = bool(checked); self.chkL = False; self.bad = False; self.flag = int(bool(checked))
+    def remark(self): self.checked = (self.chk2 or self.chkL) and not self.bad; return self.checked
+    def hb_flag(self): return 2 if self.bad else (1 if self.checked else 0)
     def X_from(self, frm, to):
         """frm's world into to's world along this edge (X maps b's world into a's)."""
         return self.X if (to == self.a and frm == self.b) else x_inverse(self.X)
@@ -94,7 +105,7 @@ def encode_hb(me, epoch, session, t, pos, mac, edges, dropped, S, U, flags=0):
     b = [HDR.pack(MAGIC, VER, me, epoch & 0xFF, flags, session & 0xFFFFFFFF, t, *pos, mac, len(edges))]
     for ed in edges:                                              # (peer, peer epoch, lock id, X, made, ref, yaw sigma, checked[, inliers])
         peer, pep, lid, X, made, ref, sy, chk = ed[:8]; ninl = int(ed[8]) if len(ed) > 8 and ed[8] and ed[8] == ed[8] else 0
-        b.append(EDG.pack(peer, pep & 0xFF, lid & 0xFFFF, *X, max(t - made, 0.0), max(t - ref, 0.0), sy if sy == sy else -1.0, int(bool(chk)), min(max(ninl, 0), 0xFFFF)))
+        b.append(EDG.pack(peer, pep & 0xFF, lid & 0xFFFF, *X, max(t - made, 0.0), max(t - ref, 0.0), sy if sy == sy else -1.0, min(max(int(chk), 0), 2), min(max(ninl, 0), 0xFFFF)))
     b.append(struct.pack('<B', len(dropped)) + b''.join(struct.pack('<H', lid & 0xFFFF) for lid in dropped))
     b.append(struct.pack('<B', len(S)) + bytes(S) + struct.pack('<B', len(U)) + bytes(U))
     return b''.join(b)
@@ -108,7 +119,7 @@ def decode_hb(g):
         o = HDR.size; E = []
         for _ in range(n):
             peer, pep, lid, yw, x, y, z, am, ar, sy, chk, ninl = EDG.unpack_from(g, o); o += EDG.size
-            E.append({'peer': peer, 'pep': pep, 'lid': lid, 'X': (yw, x, y, z), 'age_made': am, 'age_ref': ar, 'sy': sy if sy >= 0 else float('nan'), 'checked': bool(chk), 'ninl': ninl})
+            E.append({'peer': peer, 'pep': pep, 'lid': lid, 'X': (yw, x, y, z), 'age_made': am, 'age_ref': ar, 'sy': sy if sy >= 0 else float('nan'), 'checked': chk == 1, 'flag': int(chk), 'ninl': ninl})
         nd = g[o]; o += 1; D = [struct.unpack_from('<H', g, o + 2 * i)[0] for i in range(nd)]; o += 2 * nd
         nS = g[o]; S = list(g[o + 1:o + 1 + nS]); o += 1 + nS; nU = g[o]; U = list(g[o + 1:o + 1 + nU])
         return {'drone': me, 'epoch': ep, 'flags': fl, 'session': ses, 't': t, 'pos': (px, py, pz), 'mac': mac, 'edges': E, 'dropped': D, 'S': S, 'U': U}
@@ -206,20 +217,28 @@ class Graph:
         self.log('graph_drop', peer=pid, lid=None if e is None else e.eid[1], why=why)
 
     def check_pairs(self, t):
-        """two-way check from the heartbeats: my live lock of B against B's live lock of me, once per change of either estimate."""
+        """continuous two-way check of my own edges: my live lock of B against B's live lock of me (from B's heartbeat), at every change
+        of either estimate and at least every Cfg.pair_period at B's latest position. Decides my edge only (B decides its own)."""
         c = self.c; L = self.live_edges(t)
         for pid, e in self.own.items():
-            if e.checked or e.eid not in L or pid not in self.heard: continue
-            f = max((g for g in L.values() if g.a == pid and g.b == self.me), key=lambda g: g.made, default=None)
-            if f is None: continue
-            key = (e.eid, e.X, f.eid, f.X)
-            if self.pmemo.get(pid) == key: continue
-            self.pmemo[pid] = key; p = self.heard[pid]['pos']
+            f = max((g for g in L.values() if g.a == pid and g.b == self.me), key=lambda g: g.made, default=None) if e.eid in L else None
+            if f is None or pid not in self.heard:
+                if e.chk2 or e.bad:   # B's lock of me is gone: the two-way part of the mark goes (a triangle's stays)
+                    was = e.checked; e.chk2 = False; e.bad = False; e.remark(); self.pmemo.pop(pid, None); self.hb_now = self.hb_now or was != e.checked
+                    self.log('graph_pair_gone', peer=pid, edge=list(e.eid), checked=e.checked)
+                continue
+            key = (e.eid, e.X, f.eid, f.X); m = self.pmemo.get(pid)
+            if m is not None and m[0] == key and t - m[1] < c.pair_period: continue
+            self.pmemo[pid] = (key, t); p = self.heard[pid]['pos']
             res = dist3(x_apply(e.X, p), x_apply(x_inverse(f.X), p)); ry = abs(wrap(e.X[0] + f.X[0]))
-            ok = res <= c.pair_m and ry <= c.pair_deg
-            if ok: e.checked = True; f.checked = True; self.cnt['checked_2way'] += 1
-            else: self.cnt['pair_disagree'] += 1
-            self.log('graph_pair', ok=ok, peer=pid, edges=[list(e.eid), list(f.eid)], res_m=round(res, 4), yaw_deg=round(ry, 3))
+            ok = res <= c.pair_m and ry <= c.pair_deg; was = e.checked; wasbad = e.bad
+            e.chk2 = ok; e.bad = not ok; e.remark()
+            if ok and not was: self.cnt['checked_2way'] += 1
+            if not ok: self.cnt['pair_disagree'] += 1
+            if was and not e.checked: self.cnt['pair_revoked'] += 1
+            if was != e.checked or wasbad != e.bad: self.hb_now = True
+            if (m is None or m[0] != key) or was != e.checked or wasbad != e.bad:   # logged on a change only (the 1-s re-checks are silent)
+                self.log('graph_pair', ok=ok, peer=pid, edges=[list(e.eid), list(f.eid)], res_m=round(res, 4), yaw_deg=round(ry, 3), checked=e.checked)
 
     # ---------------- heartbeats
     def on_heartbeat(self, g, t):
@@ -238,8 +257,12 @@ class Graph:
         for e in h['edges']:
             eid = (x, e['lid'])
             if eid in self.black: continue
-            chk = e['checked'] or (old is not None and old['session'] == h['session'] and eid in old['edges'] and old['edges'][eid].checked)
-            E[eid] = Edge(x, e['peer'], e['X'], t - e['age_made'], t - e['age_ref'], e['sy'], eid, chk, h['epoch'], e['pep'], e['ninl'])
+            fl = e.get('flag', int(e['checked'])); oe = old['edges'].get(eid) if (old is not None and old['session'] == h['session']) else None
+            ed = Edge(x, e['peer'], e['X'], t - e['age_made'], t - e['age_ref'], e['sy'], eid, fl == 1, h['epoch'], e['pep'], e['ninl'])
+            ed.flag = fl; ed.bad = fl == 2
+            # my triangle mark on this edge carries over, unless its owner revokes it (checked -> unchecked or two-way disagreement)
+            ed.chkL = oe is not None and oe.chkL and not (oe.flag == 1 and fl != 1) and fl != 2
+            ed.remark(); E[eid] = ed
         for lid in h['dropped']: self.black.setdefault((x, lid), t)
         if old is None or old['epoch'] != h['epoch'] or old['session'] != h['session'] or {k: e.X for k, e in E.items()} != {k: e.X for k, e in old['edges'].items()}:
             self.dirty = True   # a lock made, refreshed or gone: the node steps at once (event mode)
@@ -247,7 +270,7 @@ class Graph:
         return h
 
     def heartbeat(self, t):
-        E = [(p, e.eb if e.eb is not None else 0, e.eid[1], e.X, e.made, e.ref, e.sy, e.checked, e.ninl) for p, e in self.own.items()]
+        E = [(p, e.eb if e.eb is not None else 0, e.eid[1], e.X, e.made, e.ref, e.sy, e.hb_flag(), e.ninl) for p, e in self.own.items()]
         S = [x for x in self.S if 0 <= x <= 255]; U = [x for x in self.U if 0 <= x <= 255]
         self.cnt['hb_tx'] += 1
         return encode_hb(self.me, self.epoch, self.session, t, self.pos, self.mac, E, [lid for lid in self.dropped], S, U)
@@ -320,7 +343,7 @@ class Graph:
                 for d in sorted(set(A[a]) & set(A[b])):
                     if d <= b: continue
                     tri = (A[a][b], A[b][d], A[d][a])
-                    if all(e.checked for e in tri): continue
+                    if all(e.checked or e.chkL for e in tri): continue   # checked, or passed here already (an edge 'bad' by two-way stays unchecked)
                     P = {x: (self.pos if x == self.me else (self.heard[x]['pos'] if x in self.heard else None)) for x in (a, b, d)}
                     if any(v is None for v in P.values()): continue
                     Xab = tri[0].X_from(b, a); Xbd = tri[1].X_from(d, b); Xda = tri[2].X_from(a, d)
@@ -329,7 +352,9 @@ class Graph:
                     res = max(dist3(x_apply(M, q), q) for q in pts); ry = abs(wrap(M[0]))
                     ids = [list(e.eid) for e in tri]
                     if res <= c.loop_m and ry <= c.loop_deg:
-                        for e in tri: e.checked = True
+                        was = [e.checked for e in tri]
+                        for e in tri: e.chkL = True; e.remark()
+                        if any(e.checked != w and e.a == self.me for e, w in zip(tri, was)): self.hb_now = True
                         self.cnt['loop_ok'] += 1; self.log('graph_loop', ok=True, edges=ids, res_m=round(res, 4), yaw_deg=round(ry, 3))
                     else:
                         q = self.drop_scores(tri, t); w = tri[max(range(3), key=lambda k: (q[k], tri[k].eid))]

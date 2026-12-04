@@ -25,7 +25,8 @@ Outputs (prefix RELLOC_TOPIC, default relloc):
   estimate agrees (20 cm / 2 deg). A consumer should act on confirmed only (DEPLOY_CONFIG of relloc2).
   Graph mode (RELLOC_GRAPH=1, the default since 4 Dec 2026; README "Graph mode"): transforms for every drone in the graph (own lock, adopted, chained); no pair
   protocol, so the per-peer status stays provisional: the status JSON's graph.peers.<k>.checked (every edge on the path checked by
-  two-way agreement through the heartbeats, within RELLOC_CONFIRM_CM / _DEG, or by a passed triangle) takes the place of confirmed, and
+  continuous two-way agreement through the heartbeats, within RELLOC_CONFIRM_CM / _DEG, re-checked at least once a second, or by a passed
+  triangle) takes the place of confirmed, and
   since 4 Dec 2026 transform_confirmed carries the graph's transform while it is checked (at once and at 5 Hz).
   RELLOC_LOG_DIR/relloc_<id>_<time>.jsonl: every own keyframe, received header, solve, lock, withdraw and output change (for grading).
 Settings: environment variables, see config/relloc.env and README.md. `python3 relloc_node.py --check` prints them and exits."""

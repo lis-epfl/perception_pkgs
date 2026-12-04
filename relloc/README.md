@@ -316,7 +316,8 @@ explain 8.11), with best-guess settings: the strategy study that was to choose t
   26-93 ms (p99), 0 timeouts in 600, also under radio load like 6 drones taking off.
 - **Heartbeat**: 10 Hz (`RELLOC_HB_HZ`) on the control topic, and at once (at least 50 ms apart; no spacing with `RELLOC_EVENT_SHARE=1`) when an own lock is made, refreshed or
   dropped: drone, VIO epoch, session, position in its own VIO world, radio MAC, its live locks (37 B + 35 B per lock: transform, time since
-  it was made and last refreshed, yaw sigma, checked mark, inliers). Heartbeat version 2 since 2 Dec 2026, when the inliers were added:
+  it was made and last refreshed, yaw sigma, checked mark 0 / 1 / 2 = unchecked / checked / two-way disagreement, inliers). Heartbeat version 3
+  since 4 Dec 2026 (the mark's value 2; version 2 since 2 Dec 2026, when the inliers were added):
   a drone on an older commit does not read it and is not read, so in graph mode all drones of a flight must run the same commit.
 - **Locks are edges**, used at once by every drone that hears them (no reverse-lock confirmation needed); one lock serves both directions.
   An edge lives `RELLOC_GRAPH_TTL_S` (10 s) after its last refresh (an agreeing maintenance solve). An own lock not refreshed in time is
@@ -339,8 +340,11 @@ explain 8.11), with best-guess settings: the strategy study that was to choose t
 - **Two-way check** without messages: graph mode runs node15 without the pair protocol (no 60-B estimate messages; the per-peer status
   stays `provisional`). Each drone compares its lock of B with B's own lock of it, read from B's heartbeat, at every change of either:
   within `RELLOC_CONFIRM_CM` / `_DEG` (7 cm / 1 deg, the pair-mode confirmation limit; 20 cm / 2 deg until 4 Dec 2026) at B's position
-  (the pair protocol's test, `rule15.est_agree`) both edges are checked; a disagreement changes
-  nothing. `checked` in the status `graph` (every edge on the path checked, by this or by a triangle) takes the place of `confirmed`,
+  (the pair protocol's test, `rule15.est_agree`). Continuous since 4 Dec 2026, like pair mode's confirmation: re-checked at every change
+  of either lock and at least once a second at B's latest position; each drone decides its own edge. Agreement checks it; a disagreement
+  makes it unchecked (heartbeat mark 2, and a passed triangle cannot check it) until they agree again; when B's lock of A goes, the
+  two-way part of A's mark goes too (a passed triangle's mark stays). A drone drops its own triangle mark on another drone's edge when the
+  owner revokes it. Before 4 Dec 2026 the check ran once and a disagreement changed nothing. `checked` in the status `graph` (every edge on the path checked, by this or by a triangle) takes the place of `confirmed`,
   and `transform_confirmed` carries the graph's transform while it is checked (at once, then at 5 Hz; since 4 Dec 2026).
 - **Paths**: the transform to every drone in the graph is composed along the least summed sigma, a checked edge's sigma counting half
   (`RELLOC_GRAPH_PATH=sum_chk`, default since 4 Dec 2026; `sum` = plain summed sigma, the default before; `hops` = fewest edges, `conf` =

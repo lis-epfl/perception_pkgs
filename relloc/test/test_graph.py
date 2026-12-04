@@ -40,7 +40,7 @@ def mkgraph(me, nd, **kw):
 
 def hb_from(other, t, pos, epoch=0, S=(), U=(), dropped=()):
     """the heartbeat datagram another drone sends (its own edges from its graph object)."""
-    E = [(p, e.eb if e.eb is not None else 0, e.eid[1], e.X, e.made, e.ref, e.sy, e.checked, e.ninl) for p, e in other.own.items()]
+    E = [(p, e.eb if e.eb is not None else 0, e.eid[1], e.X, e.made, e.ref, e.sy, e.hb_flag(), e.ninl) for p, e in other.own.items()]
     return G.encode_hb(other.me, epoch, other.session, t, pos, b'\0' * 6, E, list(dropped), list(S), list(U))
 
 
@@ -59,8 +59,11 @@ def main():
     check('heartbeat size 37 + 35 per edge + lists', len(hb) == 37 + 35 + 1 + 4 + 1 + 2 + 1 + 1, len(hb))
     h8 = G.decode_hb(G.encode_hb(3, 0, 99, 12.5, (1, 2, 3), bytes(6), [(6, 1, 7, (10.0, 1.0, 2.0, 3.0), 10.0, 12.0, 0.04, True), (5, 1, 8, (0.0, 0.0, 0.0, 0.0), 10.0, 12.0, 0.04, False, 70000)], [], [], []))
     check('heartbeat carries the inliers of each lock (none given: 0 = unknown; at most 65535)', h['edges'][0]['ninl'] == 512 and [e['ninl'] for e in h8['edges']] == [0, 65535], (h['edges'], h8['edges']))
-    old = bytearray(hb); old[2] = 1
-    check('a heartbeat of the version before (33-B edge records) is not read', G.VER == 2 and G.decode_hb(bytes(old)) is None and G.is_hb(bytes(old)))
+    old = bytearray(hb); old[2] = 2; old1 = bytearray(hb); old1[2] = 1
+    check('heartbeats of the versions before (2: checked byte 0/1; 1: 33-B edge records) are not read', G.VER == 3 and G.decode_hb(bytes(old)) is None
+          and G.decode_hb(bytes(old1)) is None and G.is_hb(bytes(old)))
+    h2 = G.decode_hb(G.encode_hb(3, 0, 99, 12.5, (1, 2, 3), bytes(6), [(6, 1, 7, (0.0,) * 4, 10.0, 12.0, 0.04, f, 100) for f in (0, 1, 2)], [], [], []))
+    check('checked byte 0 / 1 / 2 (2 = two-way disagreement)', [(e['flag'], e['checked']) for e in h2['edges']] == [(0, False), (1, True), (2, False)], h2['edges'])
     check('not a heartbeat: calibration / keyframe datagrams', not G.is_hb(b'RC' + b'\0' * 40) and not G.is_hb(b'R2' + b'\0' * 40))
 
     # A (0) locks B (1); B and C (2) each run a graph; C hears A's heartbeat only through ... every drone hears every heartbeat here
@@ -83,6 +86,13 @@ def main():
     nC.lock(0, true_X(W, 2, 0), t + 1.0)
     gC.on_heartbeat(hb_from(gA, t + 1.0, P[0]), t + 1.0); gC.on_heartbeat(hb_from(gB, t + 1.0, P[1]), t + 1.0); gC.step(t + 1.0, P[2], 0)
     check('consistent triangle: edges checked', any(k == 'graph_loop' and d['ok'] for k, d in lC) and gC.out[1]['checked'], [x for x in lC if x[0] == 'graph_loop'])
+    # an owner's revocation (byte 2: its two-way disagrees) clears this drone's triangle mark on that edge; a passed triangle does not
+    # check it again while it is bad, and the triangle is not re-tested at every step
+    nl = gC.cnt['loop_ok']; eB = next(iter(gB.own.values())); eB.bad = True; eB.chk2 = False; eB.remark()
+    gC.on_heartbeat(hb_from(gB, t + 1.2, P[1]), t + 1.2); gC.step(t + 1.2, P[2], 0); gC.step(t + 1.3, P[2], 0)
+    eBC = gC.heard[1]['edges'][eB.eid]
+    check("owner says two-way disagrees: the edge is unchecked here (B is now reached over the checked chain via A), triangle re-tested once, not every step",
+          not eBC.checked and eBC.bad and gC.out[1]['checked'] and list(eB.eid) not in gC.out[1]['edges'] and gC.cnt['loop_ok'] == nl + 1, (eBC.checked, eBC.bad, gC.out[1], gC.cnt['loop_ok'], nl))
     # an inconsistent triangle: C's lock of A is 0.6 m off -> the weakest edge goes; make C's lock the weakest (larger yaw sigma)
     nC2 = FakeNode(); gC2, lC2 = mkgraph(2, nC2)
     for o in (0, 1): gC2.heard[o] = {'t': 0.0, 'epoch': 0, 'session': 1000 + o, 'pos': P[o], 'mac': b'\0' * 6, 'edges': {}, 'S': [], 'U': []}
@@ -193,6 +203,23 @@ def main():
     check('two-way: 10 cm apart -> not checked (limit 7 cm / 1 deg since 4 Dec 2026, the pair-mode confirmation)', not gA.own[1].checked and gA.cnt['pair_disagree'] == 1, gA.cnt)
     nA, nB, gA, lA, gB = pair(0.0, 1.5)
     check('two-way: 1.5 deg of yaw apart -> not checked', not gA.own[1].checked and gA.cnt['pair_disagree'] == 1, gA.cnt)
+    # continuous (since 4 Dec 2026): agreement checks, a later disagreement revokes (bad, byte 2 in the heartbeat), agreement again restores;
+    # re-checked every 1 s at B's latest position even with no estimate change; B's lock of me gone -> the two-way mark goes
+    nA, nB, gA, lA, gB = pair(0.03, 0.2); ok0 = gA.own[1].checked
+    Y = true_X(W, 1, 0); nB.refresh(0, (Y[0] + 1.6, Y[1], Y[2], Y[3]), 2.5); gB.step(2.5, P[1], 0); gA.on_heartbeat(hb_from(gB, 2.5, P[1]), 2.51); hb = gA.step(2.51, P[0], 0)[0]
+    rv = (not gA.own[1].checked and gA.own[1].bad and gA.cnt['pair_revoked'] == 1 and gA.out[1]['checked'] is False and hb is not None
+          and G.decode_hb(hb)['edges'][0]['flag'] == 2)
+    nB.refresh(0, (Y[0] + 0.2, Y[1] + 0.02, Y[2], Y[3]), 3.0); gB.step(3.0, P[1], 0); gA.on_heartbeat(hb_from(gB, 3.0, P[1]), 3.01); gA.step(3.01, P[0], 0)
+    back = gA.own[1].checked and not gA.own[1].bad
+    check('two-way continuous: checked, revoked at a 1.6-deg disagreement (bad, byte 2 sent at once), checked again when they agree', ok0 and rv and back, (ok0, rv, back, gA.cnt))
+    n0 = len([1 for k, d in lA if k == 'graph_pair']); farP = (P[1][0] + 30.0, P[1][1], P[1][2])   # B 30 m away: the 0.2-deg yaw difference -> 10 cm
+    gA.on_heartbeat(hb_from(gB, 3.5, farP), 3.5); gA.step(3.5, P[0], 0); early = gA.own[1].checked
+    gA.on_heartbeat(hb_from(gB, 4.05, farP), 4.05); gA.step(4.05, P[0], 0)
+    check('two-way continuous: re-checked every 1 s at B\'s latest position (B 30 m away: 0.2 deg -> 10 cm, revoked at the 1-s re-check, not before)',
+          early and not gA.own[1].checked and gA.own[1].bad, (early, gA.own[1].checked, gA.cnt))
+    nA, nB, gA, lA, gB = pair(0.03, 0.2); ok0 = gA.own[1].checked
+    nB.withdraw(0); gB.step(2.6, P[1], 0); gA.on_heartbeat(hb_from(gB, 2.6, P[1]), 2.61); gA.step(2.61, P[0], 0)
+    check('two-way continuous: B withdraws its lock of me -> my edge loses its two-way mark', ok0 and not gA.own[1].checked and not gA.own[1].bad, (ok0, gA.own[1].checked))
 
     # event sharing (RELLOC_EVENT_SHARE): a heartbeat whose edges changed marks the graph dirty (the node steps at once); a new own lock is
     # announced at once even right after a periodic heartbeat; without it the 50-ms gap holds
