@@ -78,7 +78,7 @@ def config():
          'rx_sprio': int(E('RELLOC_RX_STREAM_PRIO', '-1')), 'nearest': E('RELLOC_NEAREST_FIRST', '1') == '1', 'near_inl': int(E('RELLOC_NEAREST_MIN_INL', '8')),
          'sched_block': E('RELLOC_SCHED_BLOCK', '1') == '1', 'tri_pad': int(E('RELLOC_TRI_PAD', '0')),
          # the shared-lock graph (README "Graph mode"); ON by default since 4 Dec 2026 (RELLOC_GRAPH=0 = pair mode, the default before)
-         'c_warm': int(E('RELLOC_C_WARM', '0')), 'event': E('RELLOC_EVENT_SHARE', '0') == '1', 'pose_late': E('RELLOC_POSE_LATE', '0') == '1', 'tx_dump': E('RELLOC_TX_DUMP', ''), 'ray_lut': E('RELLOC_RAY_LUT', '0') == '1', 'fast_side': E('RELLOC_FAST_SIDE', '0') == '1', 'fast_side_check': E('RELLOC_FAST_SIDE_CHECK', '0') == '1', 'own_early': E('RELLOC_OWN_EARLY', '0') == '1', 'event_loop': E('RELLOC_EVENT_LOOP', '0') == '1', 'intake': E('RELLOC_INTAKE', '0') == '1', 'imu_raw': E('RELLOC_IMU_RAW', '0') == '1', 'clock_file': E('RELLOC_CLOCK_FILE', ''), 'ray_lut_check': E('RELLOC_RAY_LUT_CHECK', '0') == '1', 'prep': E('RELLOC_PREP', '0') == '1',
+         'c_warm': int(E('RELLOC_C_WARM', '0')), 'event': E('RELLOC_EVENT_SHARE', '0') == '1', 'pose_late': E('RELLOC_POSE_LATE', '0') == '1', 'tx_dump': E('RELLOC_TX_DUMP', ''), 'rx_dump': E('RELLOC_RX_DUMP', ''), 'ray_lut': E('RELLOC_RAY_LUT', '0') == '1', 'fast_side': E('RELLOC_FAST_SIDE', '0') == '1', 'fast_side_check': E('RELLOC_FAST_SIDE_CHECK', '0') == '1', 'own_early': E('RELLOC_OWN_EARLY', '0') == '1', 'event_loop': E('RELLOC_EVENT_LOOP', '0') == '1', 'intake': E('RELLOC_INTAKE', '0') == '1', 'imu_raw': E('RELLOC_IMU_RAW', '0') == '1', 'clock_file': E('RELLOC_CLOCK_FILE', ''), 'ray_lut_check': E('RELLOC_RAY_LUT_CHECK', '0') == '1', 'prep': E('RELLOC_PREP', '0') == '1',
          'graph': E('RELLOC_GRAPH', '1') == '1', 'g_rank': E('RELLOC_GRAPH_RANK', 'auto').strip().lower(), 'g_path': E('RELLOC_GRAPH_PATH', 'sum_chk').strip().lower(),
          'g_drop': E('RELLOC_GRAPH_DROP', 'q').strip().lower(),   # the edge a failed loop drops: q = yaw sigma / sqrt(inliers), checked counts half; sigma = the rule up to 23dc835
          # accuracy (review24/graphlock/limits, 3 Dec 2026): pair-mode confirmation limit and mode, the fused confirmed output, the maintenance
@@ -609,8 +609,19 @@ def main():
     hs = torch.cuda.Stream(priority=torch.cuda.Stream.priority_range()[1]) if C['prio'] else torch.cuda.current_stream()   # the highest stream priority
     hsE = (torch.cuda.Stream(priority=torch.cuda.Stream.priority_range()[1]) if C['prio'] else torch.cuda.Stream()) if C['own_early'] else hs   # RELLOC_OWN_EARLY without a prep thread
     OQ = collections.deque(); air = {'epoch': None, 't_off': None, 'floor': None}; kidx = [0]; tim = collections.deque(maxlen=200); LAT = collections.deque(maxlen=50)
-    import pickle
-    TXD = open(C['tx_dump'], 'wb') if C['tx_dump'] else None   # test hook (RELLOC_TX_DUMP): every sent keyframe's datagrams with their send time
+    # the dumps (live/dump.py): RELLOC_TX_DUMP every sent keyframe's datagrams with their send time, RELLOC_RX_DUMP every datagram
+    # received with its arrival time and topic. Each is written by a thread of its own: the sender and the receiver never wait for the
+    # disk, and a dump that cannot be created or written costs the dump, never relloc.
+    from live import dump as DUMP
+    def open_dump(path, what):
+        if not path: return None
+        try: d = DUMP.Writer(os.path.expanduser(path), what)
+        except Exception as ex:
+            log('error', where=what, err=repr(ex)); print(f'[relloc] WARNING: {what} {path} not written: {ex!r}', flush=True); return None
+        log(what, file=d.path); return d
+    TXD = open_dump(C['tx_dump'], 'tx_dump'); RXD = open_dump(C['rx_dump'], 'rx_dump')
+    def dump_stats():
+        return {w: d.stats() for w, d in (('tx', TXD), ('rx', RXD)) if d is not None} or None
     def sender_loop():
         tname('rl-snd')
         while not stop.is_set():
@@ -680,8 +691,9 @@ def main():
             if sending:
                 (tx.send_kf(dg, k % 4 == 0) if GR is not None else tx.send(dg)); st['kf_sent'] += 1; LAT.append(now() - tq)
                 if TXD is not None:
-                    try: pickle.dump({'k': k, 't_img': t_img, 'tq': tq, 't_sent': now(), 'wall': time.time(), 'pose': pose6, 'epoch': ep, 'dg': [bytes(g) for g in dg]}, TXD); TXD.flush()
-                    except Exception as ex: log('error', where='tx_dump', err=repr(ex))
+                    dgb = [bytes(g) for g in dg]
+                    TXD.put({'k': k, 't_img': t_img, 'tq': tq, 't_sent': now(), 'wall': time.time(), 'pose': tuple(map(float, pose6)), 'epoch': ep, 'dg': dgb},
+                            sum(map(len, dgb)))   # plain floats: a numpy scalar would tie the file to this numpy's major version
                 e_ = {'t': tq, 'dg': dg, 'pose': pose6, 'health': info['hl'] / 255.0, 'epoch': ep, 'k': k, 'dec': info.get('dec'), 'A': None, 'lk': threading.Lock()}
                 OQ.append(e_)
                 if C['event']: PIPE_EV.set()   # the receiver takes the keyframe in at once (else at its next pass, <= 3 ms)
@@ -698,7 +710,11 @@ def main():
 
     # ---- receiver thread
     SESSION = random.SystemRandom().getrandbits(32); CAL_DG = cal.encode(C['id'], SESSION); PEER_CAL = {}; PEER_SES = {}; solve_ms = collections.deque(maxlen=200)
-    if TXD is not None: pickle.dump({'cal': bytes(CAL_DG), 'session': SESSION, 'id': C['id']}, TXD); TXD.flush()
+    if TXD is not None: TXD.put({'cal': bytes(CAL_DG), 'session': SESSION, 'id': C['id']}, len(CAL_DG))
+    if RXD is not None: RXD.put({'rx_dump': 1, 'id': C['id'], 'session': SESSION, 'transport': C['transport'], 't': now(), 'wall': time.time()})
+    RXB = []; RXN = [0, time.monotonic()]   # the RX dump's datagrams since its last record: (arrival, source, bytes); their bytes, when that record was
+    def rx_dump_put():
+        RXD.put({'t': now(), 'wall': time.time(), 'rx': RXB[:]}, RXN[0]); RXB.clear(); RXN[0] = 0; RXN[1] = time.monotonic()
     RXP = collections.defaultdict(collections.Counter)   # per peer: datagrams received, by kind (census rx_peer, with node15's late / dup / stale / bad)
     GR = None; OWNPOS = [(0.0, 0.0, 0.0)]; GSUM = [None]   # GSUM: the graph's summary, made in the receiver thread for the census
     GFORCE = [False]   # event sharing (RELLOC_EVENT_SHARE): a lock made or lost in this pass -> the graph steps in the same pass
@@ -825,6 +841,7 @@ def main():
                     w = 0.003 if any(p_.kf for p_ in nd.peers.values()) else max(0.001, min(0.05, T.get('graph', -1e9) + 0.05 - now(), GR.t_hb + 1.0 / C['hb_hz'] - now())) if GR is not None else 0.02
                     PIPE.ev.wait(w); PIPE.ev.clear()
                 else: PIPE.ev.wait(0.003); PIPE.ev.clear()   # wakes at once when a stage hands a job on
+        if RXD is not None and RXB: rx_dump_put()   # the datagrams of the last second
     def graph_step(T, t):
         """the graph's step (own edges, loops, jobs, outputs, heartbeat): every 50 ms, and at once when a lock was made or lost or a
         heartbeat changed the graph (RELLOC_EVENT_SHARE)."""
@@ -856,7 +873,10 @@ def main():
                 if GFORCE[0]: graph_step(T, t)
             n = 0
             while not tx.q.empty() and n < 2000:
-                g, ta, addr = tx.q.get_nowait(); handle(g, ta, addr); n += 1
+                g, ta, addr = tx.q.get_nowait()
+                if RXD is not None: b_ = bytes(g); RXB.append((ta, addr, b_)); RXN[0] += len(b_)   # before handle(): kept even if it fails
+                handle(g, ta, addr); n += 1
+            if RXD is not None and RXB and time.monotonic() - RXN[1] >= 1.0: rx_dump_put()
             if C['event'] and GR is not None and GR.dirty: graph_step(T, t)
             while OQ:
                 e = OQ.popleft(); OWNPOS[0] = tuple(float(v) for v in e['pose'][3:6])
@@ -932,7 +952,7 @@ def main():
                    'nearest_first': dict(nd.n_r1) if C['nearest'] else None, 'ray_lut': dict(LUTN) if C['ray_lut'] else None, 'fast_side': dict(FSC) if C['fast_side'] else None, 'fast_dec': dict(node15.DEC_CHK) if node15.FAST_DEC else None, 'imu_raw': [st['imu_raw_checked'], st['imu_raw_diff']] if C['imu_raw'] else None, 'intake': [st['intake'], st['intake_err']] if ros_in is not None else None, 'prep_skipped': st['prep_skipped'] if C['prep'] else None, 'fast_g': dict(RX.LGG.CHK) if os.environ.get('LG_FAST_OUT') == '1' else None,
                    'pipeline': ({'in_flight': PIPE.in_flight(), 'submitted': PIPE.n_sub, 'done': PIPE.n_done, 'drops': dict(NS), 'c_worker_alive': PIPE.cw.alive() if PIPE.cw is not None else None,
                                  **({'checked': PIPE.n_check, 'differ': PIPE.n_diff} if PIPE.check else {})}
-                                if PIPE is not None else None)}
+                                if PIPE is not None else None), 'dumps': dump_stats()}
             gs = GSUM[0]
             if gs is not None: msg['graph'] = {k: gs[k] for k in ('top', 'search', 'update', 'graph', 'edges_live', 'own_edges', 'signal_dbm', 'counts')}
             print('[relloc] census ' + json.dumps(msg, default=float), flush=True); log('census', **msg)
@@ -959,7 +979,9 @@ def main():
     except Exception: lc = {}
     if GR is not None and GR.rssi is not None: GR.rssi.close()
     tx.close()
-    try: log('stop', **dict(st), link=lc)
+    for d in (TXD, RXD):
+        if d is not None: d.close()
+    try: log('stop', **dict(st), link=lc, dumps=dump_stats())
     except Exception: pass
     LOG.close()
     try:
