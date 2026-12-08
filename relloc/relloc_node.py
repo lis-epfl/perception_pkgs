@@ -73,6 +73,7 @@ def config():
          'sim_time': E('RELLOC_SIM_TIME', '0') == '1', 'prio': E('RELLOC_SENDER_PRIO', '1') == '1', 'name': E('RELLOC_NODE_NAME', ''),
          'engine': E('RELLOC_XFEAT_ENGINE', 'auto'), 'parmin': float(E('RELLOC_PARMIN_DEG', '6')), 'parmin_early': float(E('RELLOC_PARMIN_EARLY_DEG', '8')),
          'early_s': float(E('RELLOC_PARMIN_EARLY_S', '8')), 'mem_gate': float(E('RELLOC_MEM_GATE_DEG', '8')),
+         'mem_shared': E('RELLOC_MEM_SHARED', '1') == '1',   # one depth memory for the rig (live/sender.py depth_memory_shared): ON by default since 8 Dec 2026; 0 = one per camera, as before
          'transport': E('RELLOC_TRANSPORT', 'ros2').strip().lower(), 'ros_domain': E('RELLOC_ROS_DOMAIN', '100').strip(), 'ros_depth': E('RELLOC_ROS_DEPTH', '128').strip(),
          'kf_hz': float(E('RELLOC_KF_HZ', '4')), 'pipe': E('RELLOC_PIPELINE', '1') == '1', 'nflight': int(E('RELLOC_NFLIGHT', '3')), 'cproc': E('RELLOC_C_PROC', '1') == '1',
          'rx_sprio': int(E('RELLOC_RX_STREAM_PRIO', '-1')), 'nearest': E('RELLOC_NEAREST_FIRST', '1') == '1', 'near_inl': int(E('RELLOC_NEAREST_MIN_INL', '8')),
@@ -203,7 +204,7 @@ def main():
                'transport': C['transport'], **link,
                'peers': sorted(peers_ok) if peers_ok else 'any', 'primary_output': '6dof' if C['six'] else '4dof', 'takeoff_hold_s': C['hold'],
                'takeoff_dz_m': C['dz'], 'parallax_floor_deg': {'until_takeoff_plus_s': C['early_s'], 'early': C['parmin_early'], 'after': C['parmin']},
-               'memory': {'store_gate_deg': C['mem_gate'], 'keeps_fresh_depths': True}, 'log_dir': C['log_dir'], 'max_queue_s': C['max_queue_s'],
+               'memory': {'store_gate_deg': C['mem_gate'], 'keeps_fresh_depths': True, 'shared': C['mem_shared']}, 'log_dir': C['log_dir'], 'max_queue_s': C['max_queue_s'],
                'topic_prefix': C['topic'], 'sim_time': C['sim_time'],
                'xfeat': (f'TensorRT {engine} ({how}, ' + ('DLA core ' + '+'.join(str(c) for _, c in paths.engine_parts(engine)) if all(c is not None for _, c in paths.engine_parts(engine)) else 'GPU') + ')') if engine else f'torch (batched): {how}',
                'xfeat_process': xf_own_process(engine), 'xfeat_warning': xf_unprotected(engine, xf_own_process(engine)),
@@ -331,7 +332,7 @@ def main():
         m = deserialize_message(raw, Image)
         if m.encoding not in ('mono8', '8UC1'): raise ValueError(f'image encoding {m.encoding}: mono8 expected')
         return np.frombuffer(m.data, np.uint8).reshape(m.height, m.step)[:, :m.width].copy()
-    S = SND.LiveSender(cal.ncam, cal.W, cal.H, C['id'], parmin=C['parmin'], parmin_early=C['parmin_early'], mem_gate=C['mem_gate'], pad=C['tri_pad']); S.CAPTURE_MODE = os.environ['CAPTURE_MODE']
+    S = SND.LiveSender(cal.ncam, cal.W, cal.H, C['id'], parmin=C['parmin'], parmin_early=C['parmin_early'], mem_gate=C['mem_gate'], pad=C['tri_pad'], mem_shared=C['mem_shared']); S.CAPTURE_MODE = os.environ['CAPTURE_MODE']
     S.TWIN = C['fast_side']
     P_ = np.load(paths.PCA); codec = PC.Codec(P_['mu'], P_['basis'], cal.W, cal.H)
     codec._mut = torch.from_numpy(codec.mu).to(dev); codec._Bt = torch.from_numpy(codec.B).to(dev)   # before any thread builds a side (they were made at first use)

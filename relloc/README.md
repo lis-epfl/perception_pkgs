@@ -51,6 +51,7 @@ Raw UDP instead of ROS 2: `export RELLOC_TRANSPORT=udp RELLOC_DEST=192.168.1.106
 | `RELLOC_PARMIN_EARLY_S` | 8 | seconds after the latch at which the floor changes to `RELLOC_PARMIN_DEG` |
 | `RELLOC_PARMIN_DEG` | 6 | the floor after the change |
 | `RELLOC_MEM_GATE_DEG` | 8 | a keyframe becomes a camera's depth memory only when at least 100 of its points reach this parallax, and only those points are stored. 0 = no gate |
+| `RELLOC_MEM_SHARED` | 1 | one depth memory for the rig (the default since 8 Dec 2026): a camera with fewer than 100 fresh points matches against the stored points of all cameras, not only its own, so a yaw in a hover keeps the depths (each stored point goes to one keypoint at most; section "Take-off and parallax floor"). 0 = one memory per camera, the behaviour before |
 | `RELLOC_XFEAT_ENGINE` | auto | `auto`: XFeat's backbone runs on both DLA cores, two images on each (`~/relloc_engines/xfeat_b2n_800x1280_dla0_int8.engine` + `..._dla1_int8.engine`, from `build_xfeat_engine.py --dla`; else the pair built before 1 Dec 2026, `xfeat_b2_...`, whose helper process then runs above the VIO: `RELLOC_XFEAT_PROC`) when both exist; else on DLA core 0 alone (`xfeat_b4n_800x1280_dla0_int8.engine`, `--dla --single`, or the older `xfeat_b4_...`); else on the GPU (`xfeat_b4_800x1280_fp16.engine`, `build_xfeat_engine.py`); else in PyTorch with a warning. An engine that does not load falls back to the next. `dla2` / `dla` / `gpu`: that engine (required); `torch`: PyTorch; a path, or two joined by `+`: those engines (a file name with `_dla<k>` runs on DLA core k) |
 | `RELLOC_DLA_CORE` | from the engine name | the DLA core of a single DLA engine (0 or 1) |
 | `RELLOC_KF_HZ` | 4 | keyframes per second (the image sets on a 1/RELLOC_KF_HZ grid: at 30 Hz cameras 4 Hz keeps 7 and 8 sets apart in turn). 5 = before 2026-11-30 |
@@ -537,6 +538,23 @@ lock less often (EuRoC). Ten of PT8F6G8's 11 wrong-lock events on TUM-VI are the
 `RELLOC_PARMIN_DEG=3 RELLOC_PARMIN_EARLY_DEG=3 RELLOC_MEM_GATE_DEG=0` gives the previous floor (with the memory fix) for a comparison
 flight. All drones of a flight must use the same values: a packet does not carry its sender's floor (each node logs its own: `floor`
 events, `own_kf.floor`).
+
+**One depth memory for the rig** (`RELLOC_MEM_SHARED=1`, the default since 8 Dec 2026). A hovering drone triangulates nothing new, so all
+its 3-D points come from the memory. With one memory per camera a yaw in the hover drained it: each camera searched only its own store,
+and after a turn it faces what another camera stored (nxt3's 4 Dec hover re-rendered for a turn: 689 memory depths at 0 deg, 358 at 90, 37
+at 180; relloc2 `review24/hoveryaw_20261208`). Now a camera with fewer than 100 fresh points matches against the stored points of all four
+cameras. The rest is unchanged: when and what a camera stores, the 1-deg cone around the bearing predicted from the camera's current pose,
+the mutual nearest neighbour with cosine > 0.75, a stored point more than 0.3 m away, a fresh depth kept. Each stored point gives its
+depth to one keypoint at most. On the same hover (relloc2 `review24/sharedmem_20261208`): 748 / 694 / 672 memory depths at 0 / 90 / 180
+deg, none wrong (at least 379 at 180 deg without the matches that the rendering flatters). With nxt6 hovering 3.3 m away and both drones
+turning, the receiver's solves are accepted at every turn (318-400 inliers, 176 needed); with one memory per camera they are rejected from
+120 deg (133 / 43 / 8 inliers at 120 / 150 / 180 deg). The accuracy is the same (median 0.16 deg / 2.4 cm from the solve without a turn).
+On the 4 Dec flight only the 15 hover keyframes change (5-13 % more memory depths). It costs about 5 ms per hover keyframe on an Orin NX
+at 612 MHz (memory step 8.6 -> 13.6 ms; in flight the drones ran this step about 2.4x slower) and nothing in flight, where no camera is
+short of fresh points; with every store full (1500 points per camera) 21.7 -> 50.6 ms. Limits: the turns are one hover moment re-rendered
+by pure rotation (no real hover with a yaw has been recorded), and the memory still makes no new depth in a hover, so once the VIO's yaw
+has drifted about 1 deg since the store its matches can be look-alikes. It changes only what a drone sends, so drones with either setting
+can fly together. `RELLOC_MEM_SHARED=0` gives one memory per camera (the behaviour before 8 Dec 2026).
 
 ## Layout
 

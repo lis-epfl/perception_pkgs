@@ -2,7 +2,7 @@
 """live.sender.LiveSender against relloc2's orin_pkg/sender_lean.py on one of its sequence files: both build every packet of the sequence;
 the test prints the SHA-256 of all datagrams (sorted per keyframe, as sender_lean's pkt_sha) and the per-keyframe datagram equality when
 a reference packet list is given. The sender runs at sender_lean's settings (floor 3 deg, no memory gate, a memory depth may replace a
-fresh one), not at the node's defaults (PT8F6G8). Needs the GPU.
+fresh one, one memory per camera), not at the node's defaults (PT8F6G8, shared memory). Needs the GPU.
 usage: python3 test_sender_parity.py <senderseq.npz> [ref_sha] [--rules]   (ref_sha: the 'pkt_sha' sender_lean.py prints for the same file)
 --rules adds checks of the parallax rule on the same keyframes (one line per check, exit 1 on a failure):
   switch     floor 8 -> 6 deg at the middle keyframe: every keyframe's fresh 3-D points (camera, keypoint, coordinates) equal those of a
@@ -30,7 +30,7 @@ def hdrx(k): return (np.asarray(Z[f'{k}_rp'], float) if f'{k}_rp' in Z.files els
 
 def run(switch_k=None, mem_min=None, **kw):
     """the whole sequence through one sender -> (pkt_sha, packet kB per keyframe, per-keyframe record of the depth memory's inputs and outputs)"""
-    S = sender.LiveSender(NC, W, H, int(os.environ.get('DRONE_ID', '0')), np_max=NMAX, reset_on_epoch=False, **kw)
+    S = sender.LiveSender(NC, W, H, int(os.environ.get('DRONE_ID', '0')), np_max=NMAX, reset_on_epoch=False, **{'mem_shared': False, **kw})   # sender_lean: one memory per camera (the checks wrap depth_memory)
     if mem_min: S.MEM_MIN = mem_min
     if switch_k is not None: S.set_floor_switch(hdrx(switch_k)[1])
     REC = []; dm0 = S.depth_memory

@@ -33,13 +33,14 @@ class LiveSender:
     MEM_MIN = 100; MEM_EVERY = 5; DEAD_MIN = 50; CAPTURE_MODE = 'global'
 
     def __init__(self, ncam, width, height, drone_id, np_max=3000, dev='cuda', reset_on_epoch=True, parmin=6.0, parmin_early=8.0, mem_gate=8.0,
-                 mem_keep_fresh=True, pad=0):
+                 mem_keep_fresh=True, pad=0, mem_shared=True):
         self.NC = NC = ncam; self.dev = dev; self.DRONE_ID = int(drone_id); self.reset_on_epoch = reset_on_epoch
         self.K = 2000 // NC
         P_ = np.load(paths.PCA); self.MU = torch.from_numpy(P_['mu'].astype(np.float32)).to(dev); self.BAS = torch.from_numpy(P_['basis'][:32].astype(np.float32)).to(dev)
         self.CODEC = packet_codec.Codec(P_['mu'], P_['basis'], width, height)
         self.PARMIN = float(parmin); self.PARMIN_EARLY = float(parmin_early); self.t_switch = None; self.floor = self.PARMIN_EARLY
         self.MEM_GATE = float(mem_gate); self.cosgate = float(np.cos(np.radians(self.MEM_GATE))); self.mem_keep_fresh = bool(mem_keep_fresh)
+        self.mem_shared = bool(mem_shared); self._mem_drop = 0   # RELLOC_MEM_SHARED: one depth memory for the rig (depth_memory_shared), on by default since 8 Dec 2026; off = one per camera (depth_memory, as before)
         self.sinb = float(np.sin(np.radians(self.BAND))); self.cosres = float(np.cos(np.radians(self.RES_MAX)))
         assert 0 <= self.RES_MAX < 90, 'gcompute has no dep > 0 test: the residual test stands in for it only below 90 deg'
         self.cospar = torch.tensor(np.cos(np.radians(self.floor)), dtype=torch.float32, device=dev)   # read by the graph: written in place only
@@ -165,7 +166,7 @@ class LiveSender:
         ok = OUT['ok'].cpu().numpy(); _t3 = _p(); idx = np.where(ok)[0]; cams = idx // NQ; q = idx % NQ
         out = (RB_I[s].cpu().numpy()[cams, q], cams, OUT['n3'].cpu().numpy(), OUT['Xrg'][torch.from_numpy(idx).to(dev)].cpu().numpy(), OUT['qz'].cpu(), q)
         _t4 = _p()
-        if self.MEM_MIN > 0: out = self.depth_memory(k, s, out, idx)
+        if self.MEM_MIN > 0: out = (self.depth_memory_shared if self.mem_shared else self.depth_memory)(k, s, out, idx)
         n_tri = int(len(idx)); n_mem = int(len(out[5]) - len(idx)); _t5 = _p()
         ki, cams_, n3c, Xrg_, b = self.build_packet(k, s, out, rp, tk, age, epoch); _t6 = _p()
         # where the time goes (ms; timing only): ingest (launches), partner buffers, graph replay until its result is on the host, the other
@@ -204,6 +205,54 @@ class LiveSender:
             if len(qi): add_i.append(RB_I[s, c][qi].cpu().numpy()); add_c.append(np.full(len(qi), c)); add_X.append(((Xm[m12[qi]].cpu().numpy() - pbk) @ Rz)); add_q.append(qi.cpu().numpy())
         if add_i: ki = np.concatenate([ki] + add_i); cams = np.concatenate([cams] + add_c); Xrg = np.concatenate([Xrg] + add_X); rq = np.concatenate([rq] + add_q)
         return ki, cams, n3, Xrg, qz, rq
+
+    # ---- RELLOC_MEM_SHARED=1 (the default since 8 Dec 2026, review24/sharedmem_20261208): one depth memory for the rig
+    def depth_memory_shared(self, k, s, out, idx):
+        """depth_memory with one memory for the rig instead of one per camera. A camera with fewer than MEM_MIN fresh points matches
+        its keypoints against the stored points of ALL cameras, not only its own. Stored points are world points, so a yaw that carries
+        them into a neighbouring camera's view no longer loses them (review24/hoveryaw_20261208; explain 1.8b).
+        Unchanged from depth_memory: when and what a camera stores (every MEM_EVERY keyframes, >= MEM_MIN fresh points at >= mem_gate,
+        only those points), who looks up (a camera with < MEM_MIN fresh points), the match rule (1-deg gate around the bearing predicted
+        from this camera's current pose, mutual nearest neighbour, cosine > MINSIM, stored point > 0.3 m away) and keep-fresh.
+        Added: a stored point gives its 3-D point to one keypoint at most, the best match over the cameras (highest cosine; ties: lower
+        camera, then lower keypoint), so one stored point cannot reach the receiver twice (a scene point that two cameras stored, once
+        each, can still come twice, as with per-camera memory and fresh points). A camera without an entry of its own now looks up too.
+        The lookups search the memory as it was before this keyframe's stores (in depth_memory a camera never stores and looks up in the
+        same keyframe either). Only stored points with a keypoint inside their gate enter the descriptor product: every other column
+        would be all -2 and can never match, and the column order is kept (the same argmax ties), so this changes no result."""
+        RB_D, RB_B, RB_V, RB_I, MEM, dev = self.RB_D, self.RB_B, self.RB_V, self.RB_I, self.MEM, self.dev
+        ki, cams, n3, Xrg, qz, rq = out; Rk, pk, pbk, yaw = self.POSE[k]; cy, sy_ = np.cos(yaw), np.sin(yaw); Rz = np.array([[cy, -sy_, 0], [sy_, cy, 0], [0, 0, 1]])
+        Xw_all = Xrg @ Rz.T + pbk; self._mem_drop = 0
+        pgate = self.OUT['par'].cpu().numpy()[idx] <= self.cosgate if self.MEM_GATE > 0 else np.ones(len(idx), bool)   # fresh points >= mem_gate
+        snap = [MEM[c] for c in sorted(MEM)]   # the rig memory before this keyframe's stores
+        need = []
+        for c in range(self.NC):   # stores: depth_memory's rule, expression for expression
+            m = cams == c; mg = m & pgate
+            if m.sum() >= self.MEM_MIN and (k % self.MEM_EVERY == 0 or c not in MEM) and mg.sum() >= self.MEM_MIN:
+                ri = RB_I[s, c].cpu().numpy(); srt = np.argsort(ri); pos = srt[np.searchsorted(ri, ki[mg], sorter=srt)]
+                MEM[c] = (RB_D[s, c][torch.from_numpy(pos).to(dev)].clone(), torch.from_numpy(Xw_all[mg]).float().to(dev))
+            if m.sum() < self.MEM_MIN: need.append(c)
+        if not need or not snap: return out
+        dm = torch.cat([x[0] for x in snap]); Xm = torch.cat([x[1] for x in snap]); dmT = dm.float().T
+        C_, Q_, J_, S_ = [], [], [], []
+        for c in need:
+            m = cams == c
+            R_ = Rk[c]; p_ = pk[c]; v = (Xm - p_) @ R_; dist = v.norm(dim=1); pred = v / dist[:, None].clamp_min(1e-6)
+            gate = ((RB_B[s, c] @ pred.T) > self.cmem) & RB_V[s, c][:, None]
+            hit = torch.where(gate.any(0))[0]   # stored points with a keypoint inside their gate (see the docstring)
+            if len(hit) == 0: continue
+            sim = (RB_D[s, c].float() @ dmT[:, hit]).masked_fill_(~gate[:, hit], -2.0); m12 = sim.argmax(1); s12 = sim.gather(1, m12[:, None])[:, 0]; m21 = sim.argmax(0)
+            good = (m21[m12] == torch.arange(len(sim), device=dev)) & (s12 > self.MINSIM) & (dist[hit][m12] > 0.3)
+            if self.mem_keep_fresh and m.any(): good[torch.from_numpy(rq[m]).to(dev)] = False   # a keypoint with a fresh 3-D point keeps it
+            qi = torch.where(good)[0]
+            if len(qi): C_.append(np.full(len(qi), c)); Q_.append(qi.cpu().numpy()); J_.append(hit[m12[qi]].cpu().numpy()); S_.append(s12[qi].cpu().numpy())
+        if not C_: return out
+        cc, qq, jj, ss = np.concatenate(C_), np.concatenate(Q_), np.concatenate(J_), np.concatenate(S_)
+        o = np.lexsort((qq, cc, -ss, jj)); first = np.ones(len(o), bool); first[1:] = jj[o][1:] != jj[o][:-1]   # per stored point: best first
+        kp = o[first]; kp = kp[np.lexsort((qq[kp], cc[kp]))]   # camera, then keypoint order (as depth_memory appends)
+        self._mem_drop = int(len(o) - len(kp))   # matches dropped by the one-keypoint-per-stored-point rule in this call; diagnostics only
+        rbi = RB_I[s].cpu().numpy(); Xk = (Xm[torch.from_numpy(jj[kp]).to(dev)].cpu().numpy() - pbk) @ Rz
+        return np.concatenate([ki, rbi[cc[kp], qq[kp]]]), np.concatenate([cams, cc[kp]]), n3, np.concatenate([Xrg, Xk]), qz, np.concatenate([rq, qq[kp]])
 
     # ---- sender_lean.build_packet (CODEC_V=3)
     def build_packet(self, k, s, out, rp, tk, age, ep):
