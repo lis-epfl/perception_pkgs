@@ -196,8 +196,22 @@ static void ov_sched_init() {
 /// critical cluster where they would contend with tracking and drop messages.
 static void ov_sched_wide_self() { if (g_aff_on) sched_setaffinity(0, sizeof(cpu_set_t), &g_cpu_all); }
 static void ov_sched_crit_self() { if (g_aff_on) sched_setaffinity(0, sizeof(cpu_set_t), &g_cpu_crit); }
+/// OV_AUX_RT=1: the auxiliary (image decoding) threads keep the scheduling class and priority the
+/// process was started with (`chrt -r 40` on its command line) and may run on every core of the
+/// auxiliary set, instead of dropping to SCHED_OTHER on one core each.  A normal-priority thread
+/// pinned to one core cannot get away from a real-time thread that takes that core: the
+/// planner's FIFO-99 optimisation held one for 80 ms at a time on 8 Dec 2026, its decode thread
+/// waited as long, and the image set with it (pose 260-390 ms old on the replay bench).
+static bool ov_aux_rt() {
+  static const bool on = [] {
+    const char *e = std::getenv("OV_AUX_RT");
+    return e && std::atoi(e) > 0;
+  }();
+  return on;
+}
 static void ov_sched_aux_self(bool nice_down) {
   if (g_aff_on) sched_setaffinity(0, sizeof(cpu_set_t), &g_cpu_aux);
+  if (ov_aux_rt()) return;
   struct sched_param sp {};
   sp.sched_priority = 0;
   pthread_setschedparam(pthread_self(), SCHED_OTHER, &sp);
@@ -216,7 +230,7 @@ struct OvDecodePool {
     for (int i = 0; i < n; i++)
       th.emplace_back([this, i] {
         ov_sched_aux_self(false); // decode latency is directly additive to pose latency: nice 0
-        if (g_aff_on) {
+        if (g_aff_on && !ov_aux_rt()) {
           cpu_set_t one;
           CPU_ZERO(&one);
           int k = 0;
