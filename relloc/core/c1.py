@@ -26,12 +26,15 @@ Removed against C1 as replayed (7.38 D8; the four together give the same lock co
 pool's confidence gate (and its "where repeated" switch), the pool's 30-match minimum, the single-solve 30-inlier floor.
 Port checks (relloc2 review24/refit_check/port, 2026-12-10): Lock on the replay's served lists = the replay's first lock on all 16,684
 starts of the 78 tables; Single, Pool, the bit, the solve's new outputs and pool_request each against the replay's records; test/test_c1.py.
+The bit through the live sender (fixed 2026-12-10, unit_desc: the wire's one-byte step code): the sender's bits = C1's bit formula on what a
+receiver decodes from its datagrams, 62,599 / 62,599 and 30,051 / 30,051 3-D keypoints (recorded s3 nxt3 and TUM-VI room 2 sequences).
 The pool's count runs as plain torch on the GPU (TorchScript recompiled it for 20-90 s per new tensor shape); on the GPU it then equals
 the replay's CPU count exactly in every check.
 Not part of C1: maintenance, the pair protocol and graph mode run as before (rule15.Maintenance with the rig's round-15 rule dict).
 No ground truth anywhere. numpy + torch only."""
 import numpy as np, torch
 import rule15
+import packet_codec as _PC
 
 SINGLE = dict(C=0.35, s0=0.0025, g=0.001, sb=0.008, cb=1.0, sc=0.015, cc=2.0, yb=2.0, tb=0.14, yc=2.0, tc=0.14, t_own=0.3, t_snd=0.3)
 POOL = dict(W=5.0, every=3, min_own=8.0, kd=0.05, c=6.0, s=0.010, A=8.0, Rm=0.35, m=0.7)
@@ -483,8 +486,13 @@ class Lock:
 
 # ======================================================================================================== the sender's repeated bit
 def unit_desc(codec, q, step):
-    """the descriptors a receiver decodes from a packet's codes (codec.decode_v3 with reconstruct: fp16), as unit fp32 vectors."""
-    d = ((np.asarray(q, np.float32) * codec.step_float(step)[:, None]) @ codec.B + codec.mu).astype(np.float16).astype(np.float32)
+    """the descriptors a receiver decodes from a packet's codes (codec.decode_v3 with reconstruct: fp16), as unit fp32 vectors (what C1's
+    bit files were built from). step = the sender's float step (its camera dicts hold 1/s in fp16) or the one-byte code of the wire: a v3
+    packet carries the code (encode_v3: step_code) and the receiver turns it back with step_value, so a float step goes through both.
+    2026-12-10 fix: the float step went into step_value as if it were the code, so every step came out ~0.015 (the code's floor), the
+    descriptors collapsed onto the PCA mean (pairwise cosine ~0.88 instead of ~0.4) and the sender marked EVERY 3-D keypoint repeated."""
+    s = np.asarray(step); code = s if s.dtype == np.uint8 else _PC.step_code(s)
+    d = ((np.asarray(q, np.float32) * _PC.step_value(code)[:, None]) @ codec.B + codec.mu).astype(np.float16).astype(np.float32)
     return d / np.maximum(np.linalg.norm(d, axis=1, keepdims=True), 1e-12)
 def repeated_codes(G, X, prev, dev='cuda', dist=BIT_DIST, rows=512):
     """round(255 * max(cos, 0)) of the best cosine of each current 3-D keypoint (unit descriptors G (n, 64), world points X (n, 3)) to any

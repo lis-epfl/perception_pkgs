@@ -587,12 +587,20 @@ Port checks (relloc2 `review24/refit_check/port`, workstation, 10 Dec 2026):
 
 - The node's lock (`c1.Lock`) on the replay's own served lists, all 78 tables (16,684 starts, 14,116 locks): every start identical (same
   locking request, same half, same time).
-- Each piece against the replay's records: the single rule (1,396 starts), the pool (424 updates, every number), the repeated bit
-  (152,995 keypoints), the solve's new outputs (margin, confidence median, candidates), and the pool rows the node builds itself.
-- `test/test_c1.py` (CPU): datagram, marks, placement, the rule's edges, the update schedule, a synthetic pooled lock.
-- Two live nodes on the s3 recording (nxt3 + nxt6, 40 s at half speed): both lock by PAIR 0.55 and 0.72 s after take-off, on the
-  transforms of the flown rule (which locks after 0.29 and 0.45 s), no errors. With the flag off the code behaves as before (the tests
-  above, sender bytes identical).
+- Each piece against the replay's records: the single rule (1,396 starts), the pool (424 updates, every number), the repeated bit's
+  comparison (152,995 keypoints), the solve's new outputs (margin, confidence median, candidates), and the pool rows the node builds itself.
+- The repeated bit through the sender (fixed 10 Dec 2026; until then the sender marked EVERY 3-D keypoint repeated, so the pool half could
+  never lock): the bit compares the descriptors a receiver decodes from the packet (`c1.unit_desc`), and the packet carries each
+  keypoint's step as a one-byte code; the sender's float step had gone into the code's decoder, so every descriptor collapsed onto the
+  PCA mean (pairwise cosine ~0.88 instead of ~0.4). Now, on the recorded sequences `senderseq_s3_nxt3` and `senderseq_tumvi_room2`
+  (40 keyframes each), the sender's bits equal those of C1's bit formula (numpy float64) on what a receiver decodes from the sender's
+  datagrams: 62,599 of 62,599 and 30,051 of 30,051 3-D keypoints. Share marked: 0.82 and 0.44 per keyframe (median); C1's bit files for
+  the same drones: 0.84 (s3 nxt3) and 0.44 (TUM-VI room 2).
+- `test/test_c1.py` (CPU): datagram, marks, placement, the rule's edges, the update schedule, a synthetic pooled lock, and the
+  descriptors of the bit = a receiver's decode of the sender's codes.
+- Two live nodes on the s3 recording (nxt3 + nxt6, 40 s at half speed; before the bit fix): both lock by PAIR 0.55 and 0.72 s after
+  take-off, on the transforms of the flown rule (which locks after 0.29 and 0.45 s), no errors. With the flag off the code behaves as
+  before (the tests above, sender bytes identical).
 
 Cost on the workstation: about 1 ms more per solve (the C stage: margins and the pool's input), and a pool update every third request,
 about 20 ms on the GPU with 4,000 pooled matches. The count runs as plain torch: a TorchScript version compiled for 20-90 s per new tensor

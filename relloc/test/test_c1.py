@@ -12,6 +12,8 @@
   pool    a synthetic room (exact matches + 1 mm noise, both drones moving, 10 requests over 3 s, rival candidates): c1.Lock locks by the
           pool on the true transform
   codes   repeated_codes: the cosine of the best match >= 1 m away, in this keyframe or the window (CPU torch)
+  desc    unit_desc on the sender's PCA codes and fp16 float steps = the descriptors a receiver decodes from the datagrams (encode_v3 ->
+          decode_v3; the wire carries a one-byte step code), the input C1's bit files were built from
   modes   modes_idx (vectorised) picks the same candidate modes as the replay's loop (cdump.modes_idx)
   epoch   BitSender resets its keyframe window on a VIO epoch change"""
 import os, sys, numpy as np
@@ -131,6 +133,17 @@ u = c1.repeated_codes(G, X, [], 'cpu')                                     # 0-1
 Gp = unit([E[1]]); Xp = np.array([[8.0, 0, 0]]); u2 = c1.repeated_codes(G, X, [(Gp, Xp)], 'cpu')   # a previous keyframe repeats 2 and 3 from >= 1 m
 ok = list(u[:2]) == [255, 255] and u[2] == 0 and u[3] == 0 and u[4] == 0 and u2[2] == 255 and u2[3] == round(255 * float(G[3] @ Gp[0]))
 check('codes', ok, f'(alone {u.tolist()}, with the window {u2.tolist()})')
+# ---------------------------------------------------------------------------------------------------------------- desc
+P_ = np.load(paths.PCA); codec = PC.Codec(P_['mu'], P_['basis'], 1280, 800); K = 60
+d64 = rng.normal(0, 0.13, (K, codec.D)).astype(np.float32) @ codec.B + codec.mu                         # descriptors around the PCA mean (spread as XFeat's)
+zq = (d64 - codec.mu) @ codec.B.T; sc = 7.0 / np.maximum(np.abs(zq).max(1, keepdims=True), 1e-6)         # the sender's quantisation (build_packet)
+q = np.clip(np.round(zq * sc), -7, 7).astype(np.int8); step = (1.0 / sc[:, 0]).astype(np.float16)      # its camera dicts hold the float step
+dep = np.full(K, np.nan); dep[:40] = rng.uniform(1.0, 8.0, 40)
+cam = {'kpts': np.column_stack([rng.uniform(0, 1279, K), rng.uniform(0, 799, K)]).astype(np.float32), 'q': q, 'step': step, 'depth': dep}
+hdr = dict(t=1.0, roll=0.0, pitch=0.0, yaw=0.1, x=0.0, y=0.0, z=1.0, epoch=1, age_s=1.0, health=200, basis=0)
+dec = codec.decode_v3(codec.encode_v3(3, 7, hdr, [cam]))['cams'][0]; Gu = c1.unit_desc(codec, q, step)
+err = float(np.abs(unit(dec['desc'].astype(np.float32)) - Gu[np.asarray(dec['idx'])]).max()); cu = (Gu @ Gu.T)[np.triu_indices(K, 1)]
+check('desc', err < 1e-6, f"(the sender's codes and fp16 steps through unit_desc = what a receiver decodes: max difference {err:.1e}; pairwise cosine median {np.median(cu):.2f})")
 # ---------------------------------------------------------------------------------------------------------------- modes
 def modes_loop(Hh, sc, nmax):   # cdump.modes_idx (the replay's candidate modes), the reference
     out = []; V = []
