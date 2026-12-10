@@ -29,7 +29,8 @@ starts of the 78 tables; Single, Pool, the bit, the solve's new outputs and pool
 The bit through the live sender (fixed 2026-12-10, unit_desc: the wire's one-byte step code): the sender's bits = C1's bit formula on what a
 receiver decodes from its datagrams, 62,599 / 62,599 and 30,051 / 30,051 3-D keypoints (recorded s3 nxt3 and TUM-VI room 2 sequences).
 The bit's distances only for pairs with cosine >= 0.778 (2026-12-10; relloc2/review24/refit_check/bitfree/bitfast, explain 7.38 D14):
-the same bits as the dense form on 5.8 M 3-D keypoints of 18 sequences and on 160 keyframes on the Orin; 6.0 instead of 42 ms per drone keyframe.
+the same bits as the dense form on 5.8 M 3-D keypoints of 18 sequences and on 160 keyframes on the Orin; 6.0 instead of 42 ms per drone keyframe,
+and 5.8 since BitSender keeps its two previous keyframes on the GPU.
 The pool's count runs as plain torch on the GPU (TorchScript recompiled it for 20-90 s per new tensor shape); on the GPU it then equals
 the replay's CPU count exactly in every check.
 Not part of C1: maintenance, the pair protocol and graph mode run as before (rule15.Maintenance with the rig's round-15 rule dict).
@@ -496,18 +497,22 @@ def unit_desc(codec, q, step):
     s = np.asarray(step); code = s if s.dtype == np.uint8 else _PC.step_code(s)
     d = ((np.asarray(q, np.float32) * _PC.step_value(code)[:, None]) @ codec.B + codec.mu).astype(np.float16).astype(np.float32)
     return d / np.maximum(np.linalg.norm(d, axis=1, keepdims=True), 1e-12)
+def _on(a, dt, dev):
+    """a numpy array or a tensor as a tensor of dtype dt on dev (BitSender keeps its window there; the tests pass numpy)."""
+    return a.to(device=dev, dtype=dt) if torch.is_tensor(a) else torch.from_numpy(np.ascontiguousarray(a, np.float32 if dt == torch.float32 else np.float64)).to(dev)
 def repeated_codes(G, X, prev, dev='cuda', dist=BIT_DIST, rows=512):
     """round(255 * max(cos, 0)) of the best cosine of each current 3-D keypoint (unit descriptors G (n, 64), world points X (n, 3)) to any
-    3-D keypoint >= dist m away among the current keyframe's and those of prev (a list of (G, X) of the previous keyframes). Only pairs with
+    3-D keypoint >= dist m away among the current keyframe's and those of prev (a list of (G, X) of the previous keyframes; numpy arrays or
+    tensors, the window is the same tensor either way: current first, then prev in its order). Only pairs with
     cosine >= 0.778 are looked at (255 x 0.778 = 198.39 < 198.5): codes >= BIT_U8 are exactly the dense form's, lower codes come out 0
     (a 198 is kept only from cosine 0.778 up); the sender uses only >= BIT_U8. The same 512-row matmuls as the dense form before 2026-12-10
     (written into one buffer), fp64 distances only for those pairs (~21 per keypoint on our drones instead of the whole window): the same
     bits, 6.0 instead of 42 ms of Orin GPU per drone keyframe."""
     n = len(G)
     if n == 0: return np.zeros(0, np.uint8)
-    Gm = np.concatenate([G] + [g for g, _ in prev]); Xm = np.concatenate([X] + [x for _, x in prev])
-    Gt = torch.from_numpy(np.ascontiguousarray(Gm, np.float32)).to(dev); Xt = torch.from_numpy(np.ascontiguousarray(Xm, np.float64)).to(dev)
-    C = torch.empty((n, len(Gm)), dtype=torch.float32, device=dev); d2 = float(dist) ** 2
+    Gt = torch.cat([_on(G, torch.float32, dev)] + [_on(g, torch.float32, dev) for g, _ in prev])
+    Xt = torch.cat([_on(X, torch.float64, dev)] + [_on(x, torch.float64, dev) for _, x in prev])
+    C = torch.empty((n, Gt.shape[0]), dtype=torch.float32, device=dev); d2 = float(dist) ** 2
     for a in range(0, n, rows): torch.matmul(Gt[a:min(n, a + rows)], Gt.T, out=C[a:min(n, a + rows)])
     ii, jj = torch.nonzero(C >= 0.778, as_tuple=True)             # no indexing by a mask below: each would wait for the GPU
     v = torch.where(((Xt[ii] - Xt[jj]) ** 2).sum(1) >= d2, C[ii, jj], -1.0)
@@ -516,8 +521,9 @@ def repeated_codes(G, X, prev, dev='cuda', dist=BIT_DIST, rows=512):
 
 
 class BitSender:
-    """the sender's state for the bit: the previous BIT_WIN keyframes' 3-D keypoints (unit descriptors, world points); reset on a VIO epoch
-    change. bits(codec, cams, Xw_list) -> per camera uint8 0/1 over its 3-D keypoints in packet order."""
+    """the sender's state for the bit: the previous BIT_WIN keyframes' 3-D keypoints (unit descriptors, world points), kept as tensors on
+    the device (since 2026-12-10: only the new keyframe goes up, -0.2 ms per drone keyframe on the Orin); reset on a VIO epoch change.
+    bits(codec, cams, Xw_list) -> per camera uint8 0/1 over its 3-D keypoints in packet order."""
     def __init__(self, dev='cuda', win=BIT_WIN): self.dev = dev; self.win = win; self.prev = []; self.epoch = None
     def bits(self, codec, cams, Xw, epoch=None):
         if epoch is not None and epoch != self.epoch: self.prev = []; self.epoch = epoch
@@ -527,8 +533,9 @@ class BitSender:
             Gs.append(unit_desc(codec, np.asarray(cm['q'])[:k], np.asarray(cm['step'])[:k]) if k else np.zeros((0, codec.B.shape[1]), np.float32))
         G = np.concatenate(Gs) if Gs else np.zeros((0, 64), np.float32); X = np.concatenate([np.asarray(x, float).reshape(-1, 3) for x in Xw]) if Xw else np.zeros((0, 3))
         assert len(G) == len(X), (len(G), len(X))
-        u8 = repeated_codes(G, X, self.prev[-self.win:] if self.win else [], self.dev)
-        self.prev = (self.prev + [(G, X)])[-self.win:] if self.win else []
+        Gt = _on(G, torch.float32, self.dev); Xt = _on(X, torch.float64, self.dev)
+        u8 = repeated_codes(Gt, Xt, self.prev[-self.win:] if self.win else [], self.dev)
+        self.prev = (self.prev + [(Gt, Xt)])[-self.win:] if self.win else []
         out = []; a = 0
         for k in n3: out.append((u8[a:a + k] >= BIT_U8).astype(np.uint8)); a += k
         return out
