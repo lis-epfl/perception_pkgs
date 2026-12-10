@@ -28,6 +28,8 @@ Port checks (relloc2 review24/refit_check/port, 2026-12-10): Lock on the replay'
 starts of the 78 tables; Single, Pool, the bit, the solve's new outputs and pool_request each against the replay's records; test/test_c1.py.
 The bit through the live sender (fixed 2026-12-10, unit_desc: the wire's one-byte step code): the sender's bits = C1's bit formula on what a
 receiver decodes from its datagrams, 62,599 / 62,599 and 30,051 / 30,051 3-D keypoints (recorded s3 nxt3 and TUM-VI room 2 sequences).
+The bit's distances only for pairs with cosine >= 0.778 (2026-12-10; relloc2/review24/refit_check/bitfree/bitfast, explain 7.38 D14):
+the same bits as the dense form on 5.8 M 3-D keypoints of 18 sequences and on 160 keyframes on the Orin; 6.0 instead of 42 ms per drone keyframe.
 The pool's count runs as plain torch on the GPU (TorchScript recompiled it for 20-90 s per new tensor shape); on the GPU it then equals
 the replay's CPU count exactly in every check.
 Not part of C1: maintenance, the pair protocol and graph mode run as before (rule15.Maintenance with the rig's round-15 rule dict).
@@ -496,15 +498,20 @@ def unit_desc(codec, q, step):
     return d / np.maximum(np.linalg.norm(d, axis=1, keepdims=True), 1e-12)
 def repeated_codes(G, X, prev, dev='cuda', dist=BIT_DIST, rows=512):
     """round(255 * max(cos, 0)) of the best cosine of each current 3-D keypoint (unit descriptors G (n, 64), world points X (n, 3)) to any
-    3-D keypoint >= dist m away among the current keyframe's and those of prev (a list of (G, X) of the previous keyframes)."""
+    3-D keypoint >= dist m away among the current keyframe's and those of prev (a list of (G, X) of the previous keyframes). Only pairs with
+    cosine >= 0.778 are looked at (255 x 0.778 = 198.39 < 198.5): codes >= BIT_U8 are exactly the dense form's, lower codes come out 0
+    (a 198 is kept only from cosine 0.778 up); the sender uses only >= BIT_U8. The same 512-row matmuls as the dense form before 2026-12-10
+    (written into one buffer), fp64 distances only for those pairs (~21 per keypoint on our drones instead of the whole window): the same
+    bits, 6.0 instead of 42 ms of Orin GPU per drone keyframe."""
     n = len(G)
     if n == 0: return np.zeros(0, np.uint8)
     Gm = np.concatenate([G] + [g for g, _ in prev]); Xm = np.concatenate([X] + [x for _, x in prev])
     Gt = torch.from_numpy(np.ascontiguousarray(Gm, np.float32)).to(dev); Xt = torch.from_numpy(np.ascontiguousarray(Xm, np.float64)).to(dev)
-    out = torch.empty(n, dtype=torch.float32, device=dev); d2 = float(dist) ** 2
-    for a in range(0, n, rows):
-        b = min(n, a + rows); Cm = Gt[a:b] @ Gt.T; D2 = ((Xt[a:b, None, :] - Xt[None, :, :]) ** 2).sum(2)
-        out[a:b] = torch.where(D2 >= d2, Cm, torch.full_like(Cm, -1.0)).amax(1)
+    C = torch.empty((n, len(Gm)), dtype=torch.float32, device=dev); d2 = float(dist) ** 2
+    for a in range(0, n, rows): torch.matmul(Gt[a:min(n, a + rows)], Gt.T, out=C[a:min(n, a + rows)])
+    ii, jj = torch.nonzero(C >= 0.778, as_tuple=True)             # no indexing by a mask below: each would wait for the GPU
+    v = torch.where(((Xt[ii] - Xt[jj]) ** 2).sum(1) >= d2, C[ii, jj], -1.0)
+    out = torch.full((n,), -1.0, dtype=torch.float32, device=dev).scatter_reduce_(0, ii, v, reduce='amax')
     return np.clip(np.round(255.0 * out.clamp_min(0.0).cpu().numpy()), 0, 255).astype(np.uint8)
 
 
