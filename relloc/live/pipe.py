@@ -40,7 +40,7 @@ def solve_g(A, B):
 def solve_c(A, B, st, g):
     if g is None: return st
     sel, IDX, CONF = g
-    L = [[] for _ in range(8)]; Wc = []; QA = []; QB = []
+    L = [[] for _ in range(8)]; Wc = []; QA = []; QB = []; IA = []; IB = []
     for (ca, cb), idx, cf in zip(sel, IDX, CONF):
         if len(idx) == 0: continue
         ia, ib = idx[:, 0], idx[:, 1]
@@ -48,10 +48,13 @@ def solve_c(A, B, st, g):
         if not okr.all(): ia, ib, cf = ia[okr], ib[okr], np.asarray(cf)[okr]
         if len(ia) == 0: continue
         Wc.append(cf); QA.append(A[ca]['q'][ia]); QB.append(B[cb]['q'][ib])
+        if RX.C1: IA.append(np.asarray(ia)); IB.append(np.asarray(ib))
         for l, x in zip(L, (np.repeat(A[ca]['c'][None], len(ia), 0), A[ca]['d'][ia], A[ca]['X'][ia], np.repeat(B[cb]['c'][None], len(ib), 0), B[cb]['d'][ib], B[cb]['X'][ib], np.full(len(ia), ca), np.full(len(ib), cb))): l.append(x)
     if not L[0]: return st
     corr = S.Corr(*[np.concatenate(x) for x in L]); st['corr_n'] = int(corr.n)
-    r = RX.ransac_amb(corr, np.concatenate(Wc))
+    cap = {} if RX.C1 else None
+    r = RX.ransac_amb(corr, np.concatenate(Wc), cap)
+    if RX.C1: RX.c1_extras(st, corr, Wc, IA, IB, A, B, cap)
     if r is None: return st
     st['ninl_raw'] = r['ninl_raw']; st['amb'] = r['amb']; st.update(r.get('amb_x', {}))
     THR = RX.THR
@@ -67,6 +70,8 @@ def solve_c(A, B, st, g):
             if inl6.sum() < 8: break
             st['x6'] = RX.refine6(corr, r['v'], inl6, THR, qA, qB, x0=st['x6'], iters=RX.LO6_IT); st['ninl6'] = int(inl6.sum())
         st['sy6'], st['st6'] = RX.sigma6(); inlf = RX.res6_all(corr, st['x6']) < THR; st['lsr'], st['lsr_mad'], st['nboth'] = RX.depth_ratio(corr, st['x6'], inlf)
+        if RX.C1: RX.c1_cf(st, Wc, inlf, r['inl'])
+    elif RX.C1: RX.c1_cf(st, Wc, r['inl'])
     return st
 
 
@@ -91,8 +96,8 @@ def warm_c(n=6, sync=None):
 
 NP_KEYS = ('c', 'd', 'X', 'q')
 def side_np(Side, cams):
-    """the numpy part of a side (what solve_c reads) for the cameras in cams."""
-    return {c: {k: Side[c][k] for k in NP_KEYS} for c in cams}
+    """the numpy part of a side (what solve_c reads) for the cameras in cams (+ the C1 repeated flags 'rep' where the side has them)."""
+    return {c: {k: Side[c][k] for k in NP_KEYS + (('rep',) if 'rep' in Side[c] else ())} for c in cams}
 
 
 from .pipe_cuda import sched_block   # noqa: E402,F401

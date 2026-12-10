@@ -31,7 +31,7 @@ class LiveNode(node15.Node):
 
     def solve_pair(self, pid, dec, i):
         st, s = super().solve_pair(pid, dec, i)
-        if s is not None:
+        if s is not None and s.get('ok', 0) > 0:   # (C1: an unposed solve carries only its pool input)
             h = dec['hdr']; x6 = st.get('x6')
             s['w6'] = six.w6_of_solve((h['roll'], h['pitch'], h['yaw'], h['x'], h['y'], h['z']), (s['v_yaw'], s['v_x'], s['v_y'], s['v_z']), x6)
             s['x6'] = None if x6 is None else [float(v) for v in x6]
@@ -45,11 +45,14 @@ class LiveNode(node15.Node):
         h = dec['hdr']
         if self.vote is not None and st.get('ok', 0) > 0 and st.get('ninl', 0) >= self.peers[pid].rule['min_inl'] and np.isfinite(st.get('lsr', np.nan)) and st.get('nboth', 0) >= 20:
             self.vote.add(self.own_id, pid, t_i, st['lsr'])
-        if st.get('ok', 0) <= 0 or st.get('x6') is None and st.get('v') is None: return st, None
+        if st.get('ok', 0) <= 0 or st.get('x6') is None and st.get('v') is None:
+            p = self.peers.get(pid)   # C1: while searching, an unposed solve still hands its matches to the pool
+            return st, (node15.c1_unposed(st, pose_i, h, i, t_i, dec.get('tp'), own_epoch) if self.c1 and p is not None and not p.lock.locked else None)
         x6 = st['x6'] if st.get('x6') is not None else np.array([0.0, 0.0, np.arctan2(st['v'][1], st['v'][0]), *st['v'][2:5]])
         v = rule15.vio_world_estimate(pose_i, (h['roll'], h['pitch'], h['yaw'], h['x'], h['y'], h['z']), x6)
         s = {'ok': st['ok'], 'ninl': st['ninl'], 'ninl_raw': st['ninl_raw'], 'amb': st['amb'], 'sy': st['sy'], 'st': st['st'], 'i': i, 'j': h['kf'],
              'h_x': 0.0, 'v_yaw': v[0], 'v_x': v[1], 'v_y': v[2], 'v_z': v[3], 'p_peer': (h['x'], h['y'], h['z']), 'epoch': h['epoch'], 'own_epoch': own_epoch}
+        if self.c1: node15.c1_fields(s, st, pose_i, h, t_i, dec.get('tp'))
         x6s = st.get('x6')
         s['w6'] = six.w6_of_solve((h['roll'], h['pitch'], h['yaw'], h['x'], h['y'], h['z']), (s['v_yaw'], s['v_x'], s['v_y'], s['v_z']), x6s)
         s['x6'] = None if x6s is None else [float(v_) for v_ in x6s]

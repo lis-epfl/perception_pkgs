@@ -201,6 +201,31 @@ class Codec:
                     'status': Codec.EST_STATUS[st], 'est': est, 'need_ack': need}
         except struct.error:
             return None
+    # 2026-12-10 (C1, core/c1.py; RELLOC_C1): repeated-bit datagram, one per keyframe: compact header with camera 0xFD, flags bit 3,
+    # keyframe = the keyframe the bits belong to; body = camera count (u1), then per camera n3 (u2) and ceil(n3 / 8) bytes of bits over its
+    # 3-D keypoints in packet order (little-endian bit order). Receivers without C1 drop it (validate / decode_v3 skip camera 0xFD).
+    BITS_CAM = 0xFD
+    @staticmethod
+    def encode_bits(drone, kf, bits):
+        body = [HC3.pack(MAGIC, VERSION_T, drone, int(kf) & 0xFFFFFFFF, Codec.BITS_CAM, 0, 1, 8), struct.pack('<B', len(bits))]
+        for b in bits:
+            b = np.asarray(b, np.uint8); body += [struct.pack('<H', len(b)), np.packbits(b, bitorder='little').tobytes()]
+        return b''.join(body)
+    @staticmethod
+    def decode_bits(dgram):
+        """-> {'drone', 'kf', 'bits': [uint8 0/1 per 3-D keypoint, per camera]} or None (not a well-formed bits datagram)."""
+        try:
+            magic, ver, drone, kf, cam, ck, nck, fl = HC3.unpack_from(dgram, 0)
+            if magic != MAGIC or ver != VERSION_T or cam != Codec.BITS_CAM or not fl & 8: return None
+            o = HC3.size; (nc,) = struct.unpack_from('<B', dgram, o); o += 1; out = []
+            for _ in range(nc):
+                (n3,) = struct.unpack_from('<H', dgram, o); o += 2; nb = (n3 + 7) // 8
+                if o + nb > len(dgram): return None
+                out.append(np.unpackbits(np.frombuffer(dgram, np.uint8, nb, o), bitorder='little')[:n3].astype(np.uint8)); o += nb
+            if o != len(dgram): return None
+            return {'drone': drone, 'kf': kf, 'bits': out}
+        except struct.error:
+            return None
     @staticmethod
     def peek(dgram):
         """compact header of a datagram: (drone, keyframe, camera, chunk, chunk count, has keyframe header)."""
@@ -218,7 +243,7 @@ class Codec:
         try:
             if len(g) < HC3.size: return False
             magic, ver, drone, kf, cam, ck, nck, fl = HC3.unpack_from(g, 0)
-            if magic != MAGIC or ver != VERSION_T or cam in (Codec.VOTE_CAM, Codec.EST_CAM) or nck == 0 or ck >= nck: return False
+            if magic != MAGIC or ver != VERSION_T or cam in (Codec.VOTE_CAM, Codec.EST_CAM, Codec.BITS_CAM) or nck == 0 or ck >= nck: return False
             o = HC3.size
             if fl & 1:
                 if len(g) < o + HK3.size: return False
@@ -235,7 +260,7 @@ class Codec:
         hdr = None; per = {}; seen = set(); nck_of = {}
         for g in dgrams:
             drone, kf, cam, ck, nck, has = self.peek(g)
-            if cam in (Codec.VOTE_CAM, Codec.EST_CAM): continue   # vote (decode_vote) / estimate (decode_est) datagram
+            if cam in (Codec.VOTE_CAM, Codec.EST_CAM, Codec.BITS_CAM): continue   # vote (decode_vote) / estimate (decode_est) / repeated-bit (decode_bits) datagram
             o = HC3.size; seen.add((cam, ck)); nck_of[cam] = nck
             if has:
                 h = self.keyframe_header(g); o += HK3.size
@@ -289,7 +314,7 @@ class Codec:
         hdr = None; per = {}; seen = set(); nck_of = {}
         for g in dgrams:
             drone, kf, cam, ck, nck, has = self.peek(g)
-            if cam in (Codec.VOTE_CAM, Codec.EST_CAM): continue
+            if cam in (Codec.VOTE_CAM, Codec.EST_CAM, Codec.BITS_CAM): continue
             o = HC3.size; seen.add((cam, ck)); nck_of[cam] = nck
             if has:
                 if hdr is None: hdr = self.keyframe_header(g)

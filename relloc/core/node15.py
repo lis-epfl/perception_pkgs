@@ -113,6 +113,33 @@ def side_equal(S1, S2):
     return True
 
 
+def attach_rep(Side, dec_cams, bits):
+    """C1 (core/c1.py): each camera of a solve side gets 'rep', the repeated flag of every keypoint (decoded order), from the keyframe's bits
+    (bits datagram or the own sender's); a camera whose bits did not arrive gets none (its 3-D rows then count as repeated)."""
+    import c1 as _C1
+    for c, r in enumerate(_C1.rep_of(dec_cams, bits)):
+        if c in Side and r is not None: Side[c]['rep'] = r
+    return Side
+def c1_fields(s, st, pose_i, h, t_i, tp):
+    """C1: the solve keys the C1 lock reads (core/c1.py Lock / Single) and its request's pool input."""
+    s['amb_8_03'] = st.get('amb_8_03', np.nan); s['st6'] = st.get('st6', np.nan); s['cf_med'] = st.get('cf_med', np.nan); s['tA'] = float(t_i); s['tB'] = float(h['t'])
+    v = (s['v_yaw'], s['v_x'], s['v_y'], s['v_z']) if np.isfinite(s.get('v_yaw', np.nan)) else None
+    s['c1'] = None if st.get('c1') is None else {'P': st['c1'], 'thr': st['thr'], 'own': tuple(float(x) for x in pose_i), 'peer': (h['roll'], h['pitch'], h['yaw'], h['x'], h['y'], h['z']),
+                                                  'tk': float(max(t_i, tp if tp is not None else h['t'])), 'v': v}
+    return s
+def c1_unposed(st, pose_i, h, i, t_i, tp, own_epoch):
+    """C1: the solve dict of a request whose solve gave no accepted pose (ok 0): it carries only the pool input (the pool takes every
+    request's matches) and the RANSAC pose as a candidate when there is one; every lock-rule key a consumer reads is present. A solve
+    without matches (no pool input) still gives one: the pool's update schedule counts every solved request, as the replay."""
+    v = (np.nan,) * 4
+    if st.get('v') is not None:
+        x6 = st['x6'] if st.get('x6') is not None else np.array([0.0, 0.0, np.arctan2(st['v'][1], st['v'][0]), *st['v'][2:5]])
+        v = rule15.vio_world_estimate(pose_i, (h['roll'], h['pitch'], h['yaw'], h['x'], h['y'], h['z']), x6)
+    s = {'ok': 0, 'ninl': int(st.get('ninl', 0) or 0), 'ninl_raw': int(st.get('ninl_raw', 0) or 0), 'amb': st.get('amb', np.nan), 'sy': np.nan, 'st': np.nan, 'i': i, 'j': h['kf'],
+         'h_x': np.nan, 'v_yaw': v[0], 'v_x': v[1], 'v_y': v[2], 'v_z': v[3], 'p_peer': (h['x'], h['y'], h['z']), 'epoch': h['epoch'], 'own_epoch': own_epoch, 'w6': None, 'x6': None}
+    return c1_fields(s, st, pose_i, h, t_i, tp)
+
+
 def _newer(e, cur):
     """modular epoch order (uint8 on the wire): True when e is ahead of cur by 1..127."""
     return 0 < ((int(e) - int(cur)) & 0xFF) < 128
@@ -176,7 +203,7 @@ class Node:
     def __init__(self, codec, solve_fn, own, own_times, win=0.25, deadline=0.010, rule=None, clock_free=True, lat_min=0.09, pf_gate=0, prefilter=None,
                  own_id=None, vote=None, set_dir=None, rig='drone4', set_rig=None, set_health=None, own_fx=None, maint_period=1.0, maint_tol=0.1, maint_late=0.15,
                  deadline_cap=0.19, deadline_margin=0.005, cand_cap=None, clock_win=10.0, kf_ttl=1.0, repair=True, buf_max=64, pair_protocol=True, link_kw=None,
-                 maint='blend', maint_kw=None, maint_free=False):
+                 maint='blend', maint_kw=None, maint_free=False, c1=False):
         # round 20: maint = the post-lock estimator of every peer added without its own. 'blend' = rule15.Maintenance (0.7 blend, 1 packet/s;
         # the configuration of every replayed number and parity test). 'kalman' = rule15.KalmanMaintenance (filter with an adaptive solve
         # rate: every keyframe after a (re)lock until converged, then 1 packet/s). maint_kw: extra options of that class.
@@ -198,12 +225,25 @@ class Node:
         # graph mode (relloc RELLOC_GRAPH=1): a locked peer may arrive as a 1-Hz keyframe stream at any phase, so maintenance takes the
         # first peer keyframe at least 0.75 period after the previous maintenance keyframe instead of the lock-phased 0.25-s window
         self.maint_free = bool(maint_free)
+        # 2026-12-10 (RELLOC_C1): the C1 lock rule (core/c1.py) in place of rule15.PeerLock while searching; maintenance, pair protocol and graph
+        # mode unchanged. The repeated bits of each peer keyframe arrive in their own datagram (on_bits) and go with the decoded keyframe.
+        self.c1 = bool(c1)
     def add_peer(self, pid, calib, maint=None, rig=None, codec=None):
         rig = rig or self.rig; rule = self.rule if rig == self.rig else rule15.RULES15[rule15.RIG_OF[rig]]
         assert codec is not None or rig == self.rig, 'a peer of another rig needs its own codec (image size -> pixel bits)'
         maint = maint or (rule15.KalmanMaintenance if self.maint_kind == 'kalman' else rule15.Maintenance)(rule=rule, **self.maint_kw)
         self.peers[pid] = Peer(calib, rule, maint, codec or self.codec, rig, self.clock_win, self.kf_ttl,
                                link=rule15.PairLink(self.own_id if self.own_id is not None else 0, pid, **self.link_kw) if self.pair_protocol else None)
+        if self.c1:
+            import c1 as _C1
+            self.peers[pid].lock = _C1.Lock(); self.peers[pid].bits = {}
+    def on_bits(self, dgram, t):
+        """C1: a peer's repeated-bit datagram (packet_codec Codec.decode_bits), kept until its keyframe is decoded (2 s at most)."""
+        m = PC.Codec.decode_bits(dgram)
+        if m is None or m['drone'] not in self.peers or not hasattr(self.peers[m['drone']], 'bits'): return False
+        b = self.peers[m['drone']].bits; b[m['kf']] = (m['bits'], t)
+        for k in [k for k, (_, tb) in b.items() if t - tb > 2.0]: del b[k]
+        return True
     def add_own_keyframe(self, t, t_now=None):
         """round 16: append an own keyframe time; returns its index (the k own(k) receives). With t_now (the time its processing finished)
         also returns own_ready's solves: (index, [(pid, decoded keyframe, index, rank)])."""
@@ -286,6 +326,7 @@ class Node:
         except Exception:
             p.n_bad += 1; p.finish(kf); return None, []
         p.finish(kf)
+        if self.c1: dec['bits'] = p.bits.pop(kf, (None, 0.0))[0] if hasattr(p, 'bits') else None
         if dec['hdr'] is None or not dec['cams'] or sum(len(c['kpts']) for c in dec['cams']) == 0: return dec, []
         if p.epoch is not None and dec['hdr']['epoch'] != p.epoch: p.n_stale += 1; return dec, []
         tp = self._peer_time(p, dec['hdr']); dec['tp'] = tp
@@ -309,6 +350,7 @@ class Node:
         h = dec['hdr']
         try:
             B = peer_side(dec, p.calib, p.codec)
+            if self.c1: attach_rep(B, dec['cams'], dec.get('bits'))
             if self.set_rig is not None: self.set_rig(p.rig, self._fx(p))
             if self.set_health is not None: self.set_health(h_own, h['health'] / 255.0)
             if self.vote is not None and self.set_dir is not None:
@@ -320,11 +362,13 @@ class Node:
             if self.set_health is not None: self.set_health(None, None)
         if self.vote is not None and st.get('ok', 0) > 0 and st.get('ninl', 0) >= p.rule['min_inl'] and np.isfinite(st.get('lsr', np.nan)) and st.get('nboth', 0) >= 20:
             self.vote.add(self.own_id, pid, t_i, st['lsr'])
-        if st.get('ok', 0) <= 0 or st.get('x6') is None and st.get('v') is None: return st, None
+        if st.get('ok', 0) <= 0 or st.get('x6') is None and st.get('v') is None:
+            return st, (c1_unposed(st, pose_i, h, i, t_i, dec.get('tp'), self.own_epoch) if self.c1 and not p.lock.locked else None)
         x6 = st['x6'] if st.get('x6') is not None else np.array([0.0, 0.0, np.arctan2(st['v'][1], st['v'][0]), *st['v'][2:5]])
         v = rule15.vio_world_estimate(pose_i, (h['roll'], h['pitch'], h['yaw'], h['x'], h['y'], h['z']), x6)
         s = {'ok': st['ok'], 'ninl': st['ninl'], 'ninl_raw': st['ninl_raw'], 'amb': st['amb'], 'sy': st['sy'], 'st': st['st'], 'i': i, 'j': h['kf'],
              'h_x': 0.0, 'v_yaw': v[0], 'v_x': v[1], 'v_y': v[2], 'v_z': v[3], 'p_peer': (h['x'], h['y'], h['z']), 'epoch': h['epoch'], 'own_epoch': self.own_epoch}
+        if self.c1: c1_fields(s, st, pose_i, h, t_i, dec.get('tp'))
         return st, s
     def vote_message(self, t):
         """datagram with this drone's depth-ratio summaries (broadcast at ~1 Hz when a vote is used)."""

@@ -73,6 +73,7 @@ def config():
          'sim_time': E('RELLOC_SIM_TIME', '0') == '1', 'prio': E('RELLOC_SENDER_PRIO', '1') == '1', 'name': E('RELLOC_NODE_NAME', ''),
          'engine': E('RELLOC_XFEAT_ENGINE', 'auto'), 'parmin': float(E('RELLOC_PARMIN_DEG', '6')), 'parmin_early': float(E('RELLOC_PARMIN_EARLY_DEG', '8')),
          'early_s': float(E('RELLOC_PARMIN_EARLY_S', '8')), 'mem_gate': float(E('RELLOC_MEM_GATE_DEG', '8')),
+         'c1': E('RELLOC_C1', '0') == '1',   # 2026-12-10: the C1 lock rule (core/c1.py; explain 7.38 D8 / D10): OFF by default = the round-15 rule of rule15.py, as flown
          'mem_shared': E('RELLOC_MEM_SHARED', '1') == '1',   # one depth memory for the rig (live/sender.py depth_memory_shared): ON by default since 8 Dec 2026; 0 = one per camera, as before
          'transport': E('RELLOC_TRANSPORT', 'ros2').strip().lower(), 'ros_domain': E('RELLOC_ROS_DOMAIN', '100').strip(), 'ros_depth': E('RELLOC_ROS_DEPTH', '128').strip(),
          'kf_hz': float(E('RELLOC_KF_HZ', '4')), 'pipe': E('RELLOC_PIPELINE', '1') == '1', 'nflight': int(E('RELLOC_NFLIGHT', '3')), 'cproc': E('RELLOC_C_PROC', '1') == '1',
@@ -205,6 +206,7 @@ def main():
                'peers': sorted(peers_ok) if peers_ok else 'any', 'primary_output': '6dof' if C['six'] else '4dof', 'takeoff_hold_s': C['hold'],
                'takeoff_dz_m': C['dz'], 'parallax_floor_deg': {'until_takeoff_plus_s': C['early_s'], 'early': C['parmin_early'], 'after': C['parmin']},
                'memory': {'store_gate_deg': C['mem_gate'], 'keeps_fresh_depths': True, 'shared': C['mem_shared']}, 'log_dir': C['log_dir'], 'max_queue_s': C['max_queue_s'],
+               **({'lock_rule': 'C1 (core/c1.py: one-rule family + depth-aware pool + repeated bit; explain 7.38 D8)'} if C['c1'] else {}),
                'topic_prefix': C['topic'], 'sim_time': C['sim_time'],
                'xfeat': (f'TensorRT {engine} ({how}, ' + ('DLA core ' + '+'.join(str(c) for _, c in paths.engine_parts(engine)) if all(c is not None for _, c in paths.engine_parts(engine)) else 'GPU') + ')') if engine else f'torch (batched): {how}',
                'xfeat_process': xf_own_process(engine), 'xfeat_warning': xf_unprotected(engine, xf_own_process(engine)),
@@ -332,7 +334,7 @@ def main():
         m = deserialize_message(raw, Image)
         if m.encoding not in ('mono8', '8UC1'): raise ValueError(f'image encoding {m.encoding}: mono8 expected')
         return np.frombuffer(m.data, np.uint8).reshape(m.height, m.step)[:, :m.width].copy()
-    S = SND.LiveSender(cal.ncam, cal.W, cal.H, C['id'], parmin=C['parmin'], parmin_early=C['parmin_early'], mem_gate=C['mem_gate'], pad=C['tri_pad'], mem_shared=C['mem_shared']); S.CAPTURE_MODE = os.environ['CAPTURE_MODE']
+    S = SND.LiveSender(cal.ncam, cal.W, cal.H, C['id'], parmin=C['parmin'], parmin_early=C['parmin_early'], mem_gate=C['mem_gate'], pad=C['tri_pad'], mem_shared=C['mem_shared'], c1=C['c1']); S.CAPTURE_MODE = os.environ['CAPTURE_MODE']
     S.TWIN = C['fast_side']
     P_ = np.load(paths.PCA); codec = PC.Codec(P_['mu'], P_['basis'], cal.W, cal.H)
     codec._mut = torch.from_numpy(codec.mu).to(dev); codec._Bt = torch.from_numpy(codec.B).to(dev)   # before any thread builds a side (they were made at first use)
@@ -394,6 +396,7 @@ def main():
                 else:
                     _d = node15.decode_kf(codec, e['dg']); _t1 = time.perf_counter(); A_ = node15.peer_side(_d, own_pc, codec, prof=pf)
                 _t2 = time.perf_counter()
+                if C['c1']: node15.attach_rep(A_, _d['cams'], e.get('bits'))
                 if C['prep'] or C['own_early']: torch.cuda.current_stream().synchronize()   # built on another thread's stream than the P stage's
                 e['A'] = A_
                 e['pf'] = {'dec': round(1e3 * (_t1 - _t0), 1), 'rays': round(pf.get('rays', 0.0), 1), 'gpu': round(pf.get('gpu', 0.0), 1), 'sync': round(1e3 * (time.perf_counter() - _t2), 1),
@@ -404,9 +407,11 @@ def main():
         if e is None: return (float(nd.own_t[i]), (0.0,) * 6, {}, None)
         return (e['t'], e['pose'], own_side(e), e['health'])
     def build_b(dec, p, pf):
-        if not C['fast_side']: return node15.peer_side(dec, p.calib, p.codec, prof=pf)
-        B_ = node15.peer_side_fast(dec, p.calib, p.codec, prof=pf)
-        if C['fast_side_check']: same_b = node15.side_equal(B_, node15.peer_side(dec, p.calib, p.codec)); fsc('checked_b'); fsc('diff_b', not same_b)
+        if not C['fast_side']: B_ = node15.peer_side(dec, p.calib, p.codec, prof=pf)
+        else:
+            B_ = node15.peer_side_fast(dec, p.calib, p.codec, prof=pf)
+            if C['fast_side_check']: same_b = node15.side_equal(B_, node15.peer_side(dec, p.calib, p.codec)); fsc('checked_b'); fsc('diff_b', not same_b)
+        if C['c1']: node15.attach_rep(B_, dec['cams'], dec.get('bits'))
         return B_
     def side_b(dec, p):
         """side B of a received keyframe: built once per decoded keyframe (the P stage, or the prep thread ahead of it), reused by every
@@ -419,10 +424,12 @@ def main():
                 dec['_pf'] = {'rays': round(pf.get('rays', 0.0), 1), 'gpu': round(pf.get('gpu', 0.0), 1), 'sync': round(1e3 * (time.perf_counter() - _t3), 1), 'thr': threading.current_thread().name[-4:]}
         return dec['_B']
     nd = RCV.LiveNode(codec, RX.solve, own, [], win=0.25, rule=None, clock_free=True, own_id=C['id'], rig=CAL.RIG, own_fx=cal.fx, pair_protocol=not C['graph'], maint_free=C['graph'], six_primary=C['six'],
-                      nearest_first=C['nearest'], near_min_inl=C['near_inl'],
+                      nearest_first=C['nearest'], near_min_inl=C['near_inl'], c1=C['c1'],
                       link_kw={'m': C['conf_cm'] / 100.0, 'd': C['conf_deg'], 'continuous': C['conf_mode'] == 'continuous', 'fuse': C['conf_fuse']},
                       maint_kw={'weight': C['maint_w'], 'withdraw_m': C['wd_cm'] / 100.0, 'withdraw_deg': C['wd_deg']})
     SQ = RCV.LiveQueue(nd)
+    if C['c1']:   # the pool count's CUDA kernels load on their first call: here, not at the first pool update in flight
+        import c1 as C1M; C1M.warmup()
     PIPE = None
     if C['pipe']:   # the pipelined receiver (live/pipe.py): P -> G -> C stages, up to RELLOC_NFLIGHT requests in flight, C in a worker process
         from live import pipe as LP
@@ -696,6 +703,7 @@ def main():
                     TXD.put({'k': k, 't_img': t_img, 'tq': tq, 't_sent': now(), 'wall': time.time(), 'pose': tuple(map(float, pose6)), 'epoch': ep, 'dg': dgb},
                             sum(map(len, dgb)))   # plain floats: a numpy scalar would tie the file to this numpy's major version
                 e_ = {'t': tq, 'dg': dg, 'pose': pose6, 'health': info['hl'] / 255.0, 'epoch': ep, 'k': k, 'dec': info.get('dec'), 'A': None, 'lk': threading.Lock()}
+                if C['c1']: e_['bits'] = info.get('c1_bits')
                 OQ.append(e_)
                 if C['event']: PIPE_EV.set()   # the receiver takes the keyframe in at once (else at its next pass, <= 3 ms)
                 if C['own_early'] and searching():   # the receiver's side of this keyframe at once: handed to the prep thread (the sender goes on
@@ -757,6 +765,10 @@ def main():
         try: drone, kf, cam, ck, nck, has = PC.Codec.peek(g)
         except Exception: st['rx_bad'] += 1; return
         if drone == C['id']: return
+        if cam == PC.Codec.BITS_CAM:   # C1 repeated bits of a peer keyframe (kept by the node until the keyframe is decoded); dropped without C1
+            RXP[drone]['bits'] += 1; st['rx_bits'] += 1
+            if C['c1']: nd.on_bits(g, t)
+            return
         RXP[drone]['est' if cam == PC.Codec.EST_CAM else 'kf'] += 1
         if cam == PC.Codec.EST_CAM: nd.on_estimate(g, t); st['rx_est'] += 1; return
         if drone not in nd.peers: st['rx_no_calib'] += 1; return
@@ -779,7 +791,7 @@ def main():
             ninl=stt.get('ninl'), ninl_raw=stt.get('ninl_raw'), amb=stt.get('amb'), sy=stt.get('sy'), st=stt.get('st'), z=z, npairs=stt.get('npairs'),
             v4=None if s is None else [s['v_yaw'], s['v_x'], s['v_y'], s['v_z']], w6=None if s is None else s['w6'], x6=None if s is None else s['x6'],
             p_peer=None if s is None else s['p_peer'], err=stt.get('error'), **extra)
-        if not was and p.lock.locked: log('lock', peer=pid, members=[[int(m['i']), int(m['j'])] for m in p.lock.members], e4=p.maint.est, e6=p.m6.est)
+        if not was and p.lock.locked: log('lock', peer=pid, members=[[int(m['i']), int(m['j'])] for m in p.lock.members], e4=p.maint.est, e6=p.m6.est, **({'lock_kind': p.lock.kind} if C['c1'] else {}))   # not 'kind': log()'s event name
         if was and not p.lock.locked: log('withdraw', peer=pid)
         if was != p.lock.locked and GR is not None: GFORCE[0] = True
         publish(pid, t2)

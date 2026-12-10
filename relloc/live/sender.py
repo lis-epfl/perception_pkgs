@@ -33,13 +33,17 @@ class LiveSender:
     MEM_MIN = 100; MEM_EVERY = 5; DEAD_MIN = 50; CAPTURE_MODE = 'global'
 
     def __init__(self, ncam, width, height, drone_id, np_max=3000, dev='cuda', reset_on_epoch=True, parmin=6.0, parmin_early=8.0, mem_gate=8.0,
-                 mem_keep_fresh=True, pad=0, mem_shared=True):
+                 mem_keep_fresh=True, pad=0, mem_shared=True, c1=False):
         self.NC = NC = ncam; self.dev = dev; self.DRONE_ID = int(drone_id); self.reset_on_epoch = reset_on_epoch
         self.K = 2000 // NC
         P_ = np.load(paths.PCA); self.MU = torch.from_numpy(P_['mu'].astype(np.float32)).to(dev); self.BAS = torch.from_numpy(P_['basis'][:32].astype(np.float32)).to(dev)
         self.CODEC = packet_codec.Codec(P_['mu'], P_['basis'], width, height)
         self.PARMIN = float(parmin); self.PARMIN_EARLY = float(parmin_early); self.t_switch = None; self.floor = self.PARMIN_EARLY
         self.MEM_GATE = float(mem_gate); self.cosgate = float(np.cos(np.radians(self.MEM_GATE))); self.mem_keep_fresh = bool(mem_keep_fresh)
+        self.c1 = bool(c1); self._c1bits = None   # RELLOC_C1 (core/c1.py): the repeated bit of every 3-D keypoint, sent in one datagram ahead of the keyframe's
+        if self.c1:
+            import c1 as _C1
+            self.BITS = _C1.BitSender(dev)
         self.mem_shared = bool(mem_shared); self._mem_drop = 0   # RELLOC_MEM_SHARED: one depth memory for the rig (depth_memory_shared), on by default since 8 Dec 2026; off = one per camera (depth_memory, as before)
         self.sinb = float(np.sin(np.radians(self.BAND))); self.cosres = float(np.cos(np.radians(self.RES_MAX)))
         assert 0 <= self.RES_MAX < 90, 'gcompute has no dep > 0 test: the residual test stands in for it only below 90 deg'
@@ -173,7 +177,7 @@ class LiveSender:
         # results back, depth memory, packet (selection + PCA codes on the GPU, then enc = the bit packing on the CPU)
         self._prof = {'ing': round(1e3 * (_t1 - _t0), 1), 'set': round(1e3 * (_t2 - _t1), 1), 'gr': round(1e3 * (_t3 - _t2), 1), 'out': round(1e3 * (_t4 - _t3), 1),
                       'mem': round(1e3 * (_t5 - _t4), 1), 'pkt': round(1e3 * (_t6 - _t5), 1), 'enc': round(1e3 * self._enc, 1)}
-        return b, {'prof': self._prof, 'dec': self._twin, 'n_tri': n_tri, 'n_mem': n_mem, 'n3_packet': [int(x) for x in n3c], 'n_partners': len(past), 'health': self.HEALTH[-1] if self.HEALTH else 0.0, 'hl': self._hl,
+        return b, {'c1_bits': self._c1bits, 'prof': self._prof, 'dec': self._twin, 'n_tri': n_tri, 'n_mem': n_mem, 'n3_packet': [int(x) for x in n3c], 'n_partners': len(past), 'health': self.HEALTH[-1] if self.HEALTH else 0.0, 'hl': self._hl,
                    'floor_deg': self.floor}
 
     TWIN = False   # review24/latency: also return what a receiver decodes from the packet (packet_codec.Codec.twin_v3; the node builds its own solve side from it)
@@ -263,15 +267,18 @@ class LiveSender:
         scs = torch.stack([RB_S[s, c] for c in range(NC)]).float(); key = scs * RB_V[s].float() + 10.0 * has.float(); o = torch.topk(key, K, dim=1).indices
         dsel = RB_D[s][torch.arange(NC, device=dev)[:, None], o].float(); z = (dsel - self.MU) @ self.BAS.T; sc_ = 7.0 / z.abs().amax(2, keepdim=True).clamp_min(1e-6)
         qz = torch.clamp(torch.round(z * sc_), -7, 7).to(torch.int8).cpu().numpy(); step = (1.0 / sc_[..., 0]).half().cpu().numpy(); o = o.cpu().numpy(); ri = RB_I[s].cpu().numpy()
-        Xw = Xrg @ Rz.T + pbk; pkn = pk.cpu().numpy(); camsd = []; n3c = np.zeros(NC, int)
+        Xw = Xrg @ Rz.T + pbk; pkn = pk.cpu().numpy(); camsd = []; n3c = np.zeros(NC, int); X3 = []
         for c in range(NC):
             rr = row[c, o[c]]; m = rr >= 0; dep = np.full(K, np.nan); dep[m] = np.linalg.norm(Xw[rr[m]] - pkn[c], axis=1); n3c[c] = int(m.sum())
             kp = self.KPTS[(k, c)][ri[c, o[c]]] if (k, c) in self.KPTS and len(self.KPTS[(k, c)]) else np.zeros((K, 2))
             va = RB_V[s, c][torch.from_numpy(o[c]).to(dev)].cpu().numpy()
             if va.sum() < self.DEAD_MIN: va[:] = False
             camsd.append({'kpts': kp[va], 'q': qz[c][va], 'step': step[c][va], 'depth': dep[va]}); n3c[c] = int(np.isfinite(dep[va]).sum())
+            if self.c1: rv = rr[va]; X3.append(Xw[rv[rv >= 0]])   # C1: world points of the camera's 3-D keypoints, in packet order (3-D first)
         OUT = self.OUT; fr = float(OUT['n3v']) / max(float(OUT['nok']), 1.0) if 'n3v' in OUT else 0.0; self.HEALTH.append(fr); hl = int(round(255 * float(np.median(self.HEALTH[-10:])))); self._hl = hl
         hdr = {'t': tk, 'roll': rp[0], 'pitch': rp[1], 'yaw': yaw, 'x': pbk[0], 'y': pbk[1], 'z': pbk[2], 'epoch': ep & 0xFF, 'age_s': age, 'health': hl, 'basis': 0}
         _e0 = time.perf_counter(); b = self.CODEC.encode_v3(self.DRONE_ID, k, hdr, camsd); self._enc = time.perf_counter() - _e0
         self._twin = self.CODEC.twin_v3(b, camsd) if self.TWIN else None
+        if self.c1:   # the bits datagram goes first (the twin is the keyframe's own datagrams), so a receiver has it when the keyframe's last datagram arrives
+            self._c1bits = self.BITS.bits(self.CODEC, camsd, X3, epoch=ep); b = [packet_codec.Codec.encode_bits(self.DRONE_ID, k, self._c1bits)] + b
         return ki, cams, n3c, Xrg, b

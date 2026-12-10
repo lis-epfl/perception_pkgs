@@ -52,6 +52,7 @@ Raw UDP instead of ROS 2: `export RELLOC_TRANSPORT=udp RELLOC_DEST=192.168.1.106
 | `RELLOC_PARMIN_DEG` | 6 | the floor after the change |
 | `RELLOC_MEM_GATE_DEG` | 8 | a keyframe becomes a camera's depth memory only when at least 100 of its points reach this parallax, and only those points are stored. 0 = no gate |
 | `RELLOC_MEM_SHARED` | 1 | one depth memory for the rig (the default since 8 Dec 2026): a camera with fewer than 100 fresh points matches against the stored points of all cameras, not only its own, so a yaw in a hover keeps the depths (each stored point goes to one keypoint at most; section "Take-off and parallax floor"). 0 = one memory per camera, the behaviour before |
+| `RELLOC_C1` | 0 | 1 = the C1 lock rule (section "The C1 lock rule"): the single-solve rule with C1's numbers, a depth-aware pool of the last 5 s of matches, and a repeated-texture bit that each drone sends in one extra datagram per keyframe. 0 = the round-15 rule of `rule15.py`, as flown. Turn it on on every drone at once |
 | `RELLOC_XFEAT_ENGINE` | auto | `auto`: XFeat's backbone runs on both DLA cores, two images on each (`~/relloc_engines/xfeat_b2n_800x1280_dla0_int8.engine` + `..._dla1_int8.engine`, from `build_xfeat_engine.py --dla`; else the pair built before 1 Dec 2026, `xfeat_b2_...`, whose helper process then runs above the VIO: `RELLOC_XFEAT_PROC`) when both exist; else on DLA core 0 alone (`xfeat_b4n_800x1280_dla0_int8.engine`, `--dla --single`, or the older `xfeat_b4_...`); else on the GPU (`xfeat_b4_800x1280_fp16.engine`, `build_xfeat_engine.py`); else in PyTorch with a warning. An engine that does not load falls back to the next. `dla2` / `dla` / `gpu`: that engine (required); `torch`: PyTorch; a path, or two joined by `+`: those engines (a file name with `_dla<k>` runs on DLA core k) |
 | `RELLOC_DLA_CORE` | from the engine name | the DLA core of a single DLA engine (0 or 1) |
 | `RELLOC_KF_HZ` | 4 | keyframes per second (the image sets on a 1/RELLOC_KF_HZ grid: at 30 Hz cameras 4 Hz keeps 7 and 8 sets apart in turn). 5 = before 2026-11-30 |
@@ -556,6 +557,51 @@ by pure rotation (no real hover with a yaw has been recorded), and the memory st
 has drifted about 1 deg since the store its matches can be look-alikes. It changes only what a drone sends, so drones with either setting
 can fly together. `RELLOC_MEM_SHARED=0` gives one memory per camera (the behaviour before 8 Dec 2026).
 
+## The C1 lock rule (RELLOC_C1, off by default)
+
+`RELLOC_C1=1` replaces the round-15 lock rule (`rule15.PeerLock`, as flown) by the rule chosen on 9-10 Dec 2026 (relloc2
+`review24/explain/relloc_explained.txt` 7.38 D8 and D10; code `core/c1.py`). Maintenance, the pair protocol and graph mode run as
+before. The rule has two halves, and whichever locks first wins:
+
+- Single solves. A solve counts when it has a valid pose and the median matcher confidence of its final inliers is >= 0.35. SOLO: its
+  6-DoF translation sigma is <= 2.5 mm + 1 mm x z. PAIR: an accepted solve on another own keyframe agrees within 2 deg / 14 cm, and both
+  have sigma <= 8 mm and z >= 1. SEP: the same with sigma <= 15 mm, z >= 2, and own and received keyframes >= 0.3 s apart. z = the
+  solve's margin over its best RANSAC hypothesis more than 8 deg / 0.3 m away.
+- The pool. Every request against the peer adds its matches (each placed with its drone's VIO pose) and its candidate transforms (its
+  pose, its 12 best RANSAC hypotheses, 8 distinct modes) to a pool of the last 5 s. At the first request, and then at every third request
+  with >= 8 inliers, the pool is scored with a depth-aware count (a match supports a transform when it lands inside an ellipse: the
+  solver's test angle across, a 5 % depth error along the direction a depth error moves it) and refitted. It locks when its margin over the
+  best rival more than 8 deg / 0.3 m away is >= 6, its depth-aware sigma is <= 10 mm, its support spans >= 8 deg from each drone and
+  >= 0.35 m, and at most 70 % of its support is "repeated".
+- The repeated bit. Each drone marks the 3-D keypoints of a keyframe whose descriptor has a look-alike (cosine >= 0.78) >= 1 m away in
+  this keyframe or its two previous ones, and sends the marks in one extra datagram per keyframe (camera id 0xFD; 62 B for 310 points).
+  A row of the pool uses the sender's mark when it has the sender's 3-D point, else the own one. A mark that did not arrive counts as
+  repeated. A node with this code and the flag off counts the datagram (`rx_peer` ... `bits`) and drops it; older code drops it as
+  malformed (its length check). Turn the flag on on every drone at once.
+
+Replays (relloc2 `review24/refit_check`; correct locks / wrong, 5 Hz and 4 Hz): our drones 6,511 / 1 and 6,518 / 0, EuRoC V1 2,251 / 6
+and 2,147 / 8, TUM-VI 4,870 / 1 and 4,828 / 1, UZH-FPV 49 / 2 and 45 / 0. Against the flown rule at 4 Hz the drones' lock time p90 goes
+from 0.610 to 0.772 s.
+
+Port checks (relloc2 `review24/refit_check/port`, workstation, 10 Dec 2026):
+
+- The node's lock (`c1.Lock`) on the replay's own served lists, all 78 tables (16,684 starts, 14,116 locks): every start identical (same
+  locking request, same half, same time).
+- Each piece against the replay's records: the single rule (1,396 starts), the pool (424 updates, every number), the repeated bit
+  (152,995 keypoints), the solve's new outputs (margin, confidence median, candidates), and the pool rows the node builds itself.
+- `test/test_c1.py` (CPU): datagram, marks, placement, the rule's edges, the update schedule, a synthetic pooled lock.
+- Two live nodes on the s3 recording (nxt3 + nxt6, 40 s at half speed): both lock by PAIR 0.55 and 0.72 s after take-off, on the
+  transforms of the flown rule (which locks after 0.29 and 0.45 s), no errors. With the flag off the code behaves as before (the tests
+  above, sender bytes identical).
+
+Cost on the workstation: about 1 ms more per solve (the C stage: margins and the pool's input), and a pool update every third request,
+about 20 ms on the GPU with 4,000 pooled matches. The count runs as plain torch: a TorchScript version compiled for 20-90 s per new tensor
+shape and held the receiver up for 33 s at its first update. Not measured on an Orin yet.
+
+Logs: `lock` lines carry `lock_kind` (pair, sep, solo or pool); the start-up summary shows `lock_rule`. In graph mode a pool lock has
+no member solves, so its edge goes out with an unknown sigma and inlier count, and other drones weight it neutrally. The C1 hooks change
+`core/orin_dump.py` (now 361e416bdbcc), `core/node15.py` and `core/packet_codec.py`; with the flag off they do nothing.
+
 ## Layout
 
 ```
@@ -565,12 +611,14 @@ live/                 new code: sender.py (relloc2's sender_lean.py as a class, 
                       transport.py (between the drones: ROS 2 or UDP), pipe.py + cworker.py + pipe_cuda.py (the pipelined receiver),
                       xfeat_dla.py (XFeat's backbone on one or both DLA cores)
                       xfeat_proc.py (the image stage in its own process: RELLOC_XFEAT_PROC)
-core/                 relloc2 modules, byte-identical copies (md5 below): the evaluated receiver, lock rule, codec
+core/                 relloc2 modules, copies (md5 below): the evaluated receiver, lock rule, codec
+                      + c1.py (new, 10 Dec 2026: the C1 lock rule, RELLOC_C1)
 third_party/          XFeat + LighterGlue (verlab/accelerated_features e92685f, Apache-2.0: modules and weights unchanged)
 config/relloc.env     the flags
 scripts/              run_relloc.sh, build_xfeat_engine.py, mps.sh (the CUDA MPS server)
 test/                 test_units.py, test_sender_parity.py, test_ros2_transport.py, test_nearest.py, play_pair.py (replay of recordings for the node),
                       test_xfeat_proc.py + fake_xfeat_helper.py (the helper process's protocol and failure handling with a stand-in helper, CPU only)
+                      test_c1.py (the C1 lock rule, CPU only)
 ```
 
 `core/` = relloc2's `orin_pkg/` (and `rule15.py`) of 2026-10-21, md5 (first 12 digits): `lg_trt.py` e28ac6ce6d5f, `lggraph.py`
@@ -583,7 +631,8 @@ frames, the cache of relloc2 review24 GL A2; the batch-2 and batch-4 exports nam
 (d0da570848ea, new 1 Dec 2026) and `data/xfeat_b4n_800x1280.onnx` (9d7f9b071484, new) are the two graphs cut after the image
 normalisation (ReduceMean + InstanceNormalization removed, input `img_norm`; every tensor after it keeps its name), and
 `data/xfeat_b4n_int8.calib` (f4cb73c44513, new) is the calibration file plus one line, the scale of `img_norm` (that of the tensor it
-replaces): the DLA engines are built from these (section "GPU sharing and the receiver").
+replaces): the DLA engines are built from these (section "GPU sharing and the receiver"). The `.py` md5 values are those of the
+copies of 2026-10-21: `node15.py`, `orin_dump.py`, `packet_codec.py` and `rule15.py` have changed here since (`git log` says when and why).
 
 What the live code does differently from relloc2's evaluated replay:
 

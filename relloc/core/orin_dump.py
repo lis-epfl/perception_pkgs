@@ -21,6 +21,7 @@ import solver as S, lggraph as LGG
 from modules.xfeat import XFeat
 from scipy.spatial.transform import Rotation as Rot
 E = os.environ.get; PAIR = None   # round 15: importable (node15.py); the grid dump runs in main()
+C1 = E('RELLOC_C1', '0') == '1'   # 2026-12-10: the C1 lock rule's extras per solve (core/c1.py): amb_8_03, cf_med, the pool input st['c1'], st['thr']; off = unchanged
 os.environ.setdefault('LG_LAYERS', '5'); ITERS = int(E('ITERS', '150')); WIN = float(E('WIN', '0.25')); OFFSTEP = int(E('OFFSTEP', '4')); HMAX = float(E('HMAX', '5'))
 MINCONF = float(E('MINCONF', '0.1')); THR = float(E('THR', '0.6')); MININL = int(E('MININL', '30')); WQ = float(E('WQ', '0.3'))   # round 16: MININL 30 as every round-15 dump (min over rule15.RULES15 floors)
 CAMPAIRS = int(E('CAMPAIRS', '6')); MIN_MNN = int(E('MIN_MNN', '15')); PAIRSEL = E('PAIRSEL', 'rel'); REL = float(E('REL', '0.5')); TAGX = E('TAGX', '')
@@ -285,8 +286,9 @@ AMB_COLS = list(AMB_RADII) + ['amb_u', 'amb_uf']
 ZSET_PX = [float(v) for v in E('ZSET', '').split(',') if v]; RANSAC_SEED = int(E('RANSAC_SEED', '0')); HYP_XP = E('HYP_XP', 'np')   # round 14: seed of the RANSAC samples (0 in every reported run; other seeds measure the sampling noise of the lock statistics)
 SCORE = E('SCORE', 'jit')   # round 14: fused TorchScript scoring (score_jit.py; identical counts) | 'plain' = solver.score_many_t
 import score_jit as SJ
-def ransac_amb(corr, w):
-    """ransac3 with the hypothesis table kept: returns the refined solution and the ambiguity ratio of the scores."""
+def ransac_amb(corr, w, cap=None):
+    """ransac3 with the hypothesis table kept: returns the refined solution and the ambiguity ratio of the scores. cap (C1): a dict that
+    receives the hypothesis table and its scores ('Hh', 'sc')."""
     if HYP_XP == 'torch':   # round 14 test: closed-form hypotheses on the GPU (same samples)
         Ht = S.hyps_cf(corr, ITERS, RANSAC_SEED, None, torch)
         if Ht is None or len(Ht) == 0: return None
@@ -300,6 +302,8 @@ def ransac_amb(corr, w):
     dyaw = np.abs(np.degrees(np.arctan2(Hh[:, 1] * v[0] - Hh[:, 0] * v[1], Hh[:, 0] * v[0] + Hh[:, 1] * v[1]))); dt = np.linalg.norm(Hh[:, 2:5] - v[2:5], axis=1)
     far = (dyaw > 3.0) | (dt > 0.3); second = float(sc[far].max()) if far.any() else 0.0
     amb_x = {}
+    if cap is not None: cap['Hh'] = Hh; cap['sc'] = sc
+    if C1: f8_ = (dyaw > 8.0) | (dt > 0.3); amb_x['amb_8_03'] = (float(sc[f8_].max()) if f8_.any() else 0.0) / max(best, 1.0)   # C1: the margin's rival radius (od_pool RADII)
     for px_ in ZSET_PX:   # round 15: margin z of the RANSAC table at other test thresholds (online GT-free threshold selection, rig15.THR_SET_PX)
         sc_ = SJ.count(corr, Ht, px_ * THR / THR_PX if THR_PX > 0 else px_ * 0.6 / 2.64).cpu().numpy(); b_ = int(np.argmax(sc_)); v_ = Hh[b_]; bb_ = float(sc_[b_])
         dy_ = np.abs(np.degrees(np.arctan2(Hh[:, 1] * v_[0] - Hh[:, 0] * v_[1], Hh[:, 0] * v_[0] + Hh[:, 1] * v_[1]))); dt_ = np.linalg.norm(Hh[:, 2:5] - v_[2:5], axis=1)
@@ -340,7 +344,7 @@ def solve(A, B):
     sel = select_pairs(cnt); st['npairs'] = len(sel); t_ = _pt('prefilter', t_)
     if not sel: return st
     IDX, CONF = G.match_many([(A[ca]['dic'], B[cb]['dic']) for ca, cb in sel], min_conf=MINCONF, return_conf=True); t_ = _pt('matcher', t_)
-    L = [[] for _ in range(8)]; Wc = []; QA = []; QB = []
+    L = [[] for _ in range(8)]; Wc = []; QA = []; QB = []; IA = []; IB = []
     for (ca, cb), idx, cf in zip(sel, IDX, CONF):
         if len(idx) == 0: continue
         ia, ib = idx[:, 0], idx[:, 1]
@@ -348,10 +352,13 @@ def solve(A, B):
         if not okr.all(): ia, ib, cf = ia[okr], ib[okr], np.asarray(cf)[okr]
         if len(ia) == 0: continue
         Wc.append(cf); QA.append(A[ca]['q'][ia]); QB.append(B[cb]['q'][ib])
+        if C1: IA.append(np.asarray(ia)); IB.append(np.asarray(ib))
         for l, x in zip(L, (np.repeat(A[ca]['c'][None], len(ia), 0), A[ca]['d'][ia], A[ca]['X'][ia], np.repeat(B[cb]['c'][None], len(ib), 0), B[cb]['d'][ib], B[cb]['X'][ib], np.full(len(ia), ca), np.full(len(ib), cb))): l.append(x)
     if not L[0]: return st
     corr = S.Corr(*[np.concatenate(x) for x in L]); st['corr_n'] = int(corr.n); t_ = _pt('correspondences', t_)
-    r = ransac_amb(corr, np.concatenate(Wc)); t_ = _pt('ransac + 4-DoF refine', t_)
+    cap = {} if C1 else None
+    r = ransac_amb(corr, np.concatenate(Wc), cap); t_ = _pt('ransac + 4-DoF refine', t_)
+    if C1: c1_extras(st, corr, Wc, IA, IB, A, B, cap)
     if r is None: return st
     st['ninl_raw'] = r['ninl_raw']; st['amb'] = r['amb']; st.update(r.get('amb_x', {}))
     if WQ < 1.0 and r['ninl'] >= 8 and REFINE_Q:
@@ -367,7 +374,20 @@ def solve(A, B):
             st['x6'] = refine6(corr, r['v'], inl6, THR, qA, qB, x0=st['x6'], iters=LO6_IT); st['ninl6'] = int(inl6.sum())
         t_ = _pt('6-DoF refine + reselection', t_)
         st['sy6'], st['st6'] = sigma6(); inlf = res6_all(corr, st['x6']) < THR; st['lsr'], st['lsr_mad'], st['nboth'] = depth_ratio(corr, st['x6'], inlf)
+        if C1: c1_cf(st, Wc, inlf, r['inl'])
+    elif C1: c1_cf(st, Wc, r['inl'])
     return st
+def c1_extras(st, corr, Wc, IA, IB, A, B, cap):
+    """C1 (core/c1.py): the pool input of this solve (also when RANSAC finds no pose: the pool takes every request's matches) and the test
+    threshold it ran at."""
+    import c1 as _C1
+    st['c1'] = _C1.solve_payload(corr, np.concatenate(Wc), np.concatenate(IA), np.concatenate(IB), A, B, cap.get('Hh'), cap.get('sc')); st['thr'] = float(THR)
+def c1_cf(st, Wc, inl, inl4=None):
+    """C1: median matcher confidence of the final inliers (res6_all < THR; the 4-DoF inliers when that set is empty), as the replay's
+    cf_med (onerule/B/cf cfrun.py: od_sig CFCOLS)."""
+    cf = np.concatenate(Wc).astype(np.float32); inl = np.asarray(inl, bool)
+    if not inl.any() and inl4 is not None: inl = np.asarray(inl4, bool)
+    st['cf_med'] = float(np.median(cf[inl])) if inl.any() else float('nan')
 # ---- round 14 doorway emulation: keep only keypoints whose ray lies within CONE_DEG of the direction to the other drone (CONE_SIDE both|A|B) ----
 CONE = float(E('CONE_DEG', '0')); CONE_SIDE = E('CONE_SIDE', 'both'); PKT_K = int(E('PKT_K', '0'))
 def _cone(P, yaw, p_self, p_other, cone):
