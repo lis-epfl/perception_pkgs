@@ -34,12 +34,17 @@ and 5.8 since BitSender keeps its two previous keyframes on the GPU.
 The pool's count runs as plain torch on the GPU (TorchScript recompiled it for 20-90 s per new tensor shape); on the GPU it then equals
 the replay's CPU count exactly in every check.
 Not part of C1: maintenance, the pair protocol and graph mode run as before (rule15.Maintenance with the rig's round-15 rule dict).
+SoloLock (RELLOC_SOLO, the DEFAULT since 2026-12-10 when RELLOC_C1 is off; user decision, explain 7.38 D12 / D18): one solve locks when it
+lies on the SOLO line (st6 <= 2.5 mm + 1 mm x z, C1's numbers, every rig): on our drones as the round-15 rule (4 Hz replays, same served
+solves: 6,463 / 0 against 6,517 / 1 correct / wrong, median lock 0.37 s both, p90 0.74 against 0.61 s), Machine Hall 5.0 against 11.5 %
+wrong, Vicon room 2 0.74 against 5.6 %; two numbers instead of the round-15 rule's per-rig tiers. RELLOC_SOLO=0 = the round-15 rule.
 No ground truth anywhere. numpy + torch only."""
 import numpy as np, torch
 import rule15
 import packet_codec as _PC
 
 SINGLE = dict(C=0.35, s0=0.0025, g=0.001, sb=0.008, cb=1.0, sc=0.015, cc=2.0, yb=2.0, tb=0.14, yc=2.0, tc=0.14, t_own=0.3, t_snd=0.3)
+SOLO = dict(s0=0.0025, g=0.001)                  # RELLOC_SOLO (default): SoloLock, the SOLO line alone
 POOL = dict(W=5.0, every=3, min_own=8.0, kd=0.05, c=6.0, s=0.010, A=8.0, Rm=0.35, m=0.7)
 BIT_DIST = 1.0; BIT_WIN = 2; BIT_U8 = 199          # round(255 * 0.78)
 AMB_FAR = (8.0, 0.3)                              # the single-solve margin's rival radius (deg, m)
@@ -92,6 +97,27 @@ class Single:
         with np.errstate(invalid='ignore'):
             if sig[q] <= p['s0'] + p['g'] * z[q]: return 'solo', [ev[q]]
         return None
+
+
+class SoloLock:
+    """the SOLO rule (RELLOC_SOLO, the default lock rule while searching; explain 7.38 D12 / D18) with rule15.PeerLock's interface: add(s) ->
+    None until locked, then the estimate (yaw deg, x, y, z); locked, estimate, members ([the locking solve]), kind ('solo'), reset().
+    A solve locks when it has a valid pose and its 6-DoF translation sigma st6 <= s0 + g x z, z = rule15.zmargin(s, 'amb_8_03') (the margin
+    over the best RANSAC mode more than 8 deg / 0.3 m away). Solve keys: ok, v_yaw, v_x, v_y, v_z, ninl, ninl_raw, amb_8_03, st6."""
+    def __init__(self, p=None):
+        self.p = dict(SOLO if p is None else p); self.reset()
+    def reset(self):
+        self.locked = False; self.estimate = None; self.members = []; self.kind = None
+    def add(self, s):
+        if self.locked: return self.estimate
+        try:
+            ok = s is not None and s.get('ok', 0) > 0 and np.isfinite(s['v_yaw']) and np.isfinite(s.get('st6', np.nan))
+        except (KeyError, TypeError):
+            ok = False
+        if not ok: return None
+        with np.errstate(invalid='ignore'):
+            if not (s['st6'] <= self.p['s0'] + self.p['g'] * zmargin8(s)): return None
+        self.members = [dict(s)]; self.kind = 'solo'; self.estimate = fuse(self.members); self.locked = True; return self.estimate
 
 
 def fuse(members):

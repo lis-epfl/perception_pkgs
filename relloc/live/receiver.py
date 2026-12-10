@@ -52,7 +52,7 @@ class LiveNode(node15.Node):
         v = rule15.vio_world_estimate(pose_i, (h['roll'], h['pitch'], h['yaw'], h['x'], h['y'], h['z']), x6)
         s = {'ok': st['ok'], 'ninl': st['ninl'], 'ninl_raw': st['ninl_raw'], 'amb': st['amb'], 'sy': st['sy'], 'st': st['st'], 'i': i, 'j': h['kf'],
              'h_x': 0.0, 'v_yaw': v[0], 'v_x': v[1], 'v_y': v[2], 'v_z': v[3], 'p_peer': (h['x'], h['y'], h['z']), 'epoch': h['epoch'], 'own_epoch': own_epoch}
-        if self.c1: node15.c1_fields(s, st, pose_i, h, t_i, dec.get('tp'))
+        if self.c1 or self.solo: node15.c1_fields(s, st, pose_i, h, t_i, dec.get('tp'))
         x6s = st.get('x6')
         s['w6'] = six.w6_of_solve((h['roll'], h['pitch'], h['yaw'], h['x'], h['y'], h['z']), (s['v_yaw'], s['v_x'], s['v_y'], s['v_z']), x6s)
         s['x6'] = None if x6s is None else [float(v_) for v_ in x6s]

@@ -73,7 +73,8 @@ def config():
          'sim_time': E('RELLOC_SIM_TIME', '0') == '1', 'prio': E('RELLOC_SENDER_PRIO', '1') == '1', 'name': E('RELLOC_NODE_NAME', ''),
          'engine': E('RELLOC_XFEAT_ENGINE', 'auto'), 'parmin': float(E('RELLOC_PARMIN_DEG', '6')), 'parmin_early': float(E('RELLOC_PARMIN_EARLY_DEG', '8')),
          'early_s': float(E('RELLOC_PARMIN_EARLY_S', '8')), 'mem_gate': float(E('RELLOC_MEM_GATE_DEG', '8')),
-         'c1': E('RELLOC_C1', '0') == '1',   # 2026-12-10: the C1 lock rule (core/c1.py; explain 7.38 D8 / D10): OFF by default = the round-15 rule of rule15.py, as flown
+         'c1': E('RELLOC_C1', '0') == '1',   # 2026-12-10: the C1 lock rule (core/c1.py; explain 7.38 D8 / D10): OFF by default
+         'solo': E('RELLOC_SOLO', '1') == '1' and E('RELLOC_C1', '0') != '1',   # 2026-12-10: the SOLO rule (core/c1.py SoloLock; explain 7.38 D18), the default when C1 is off; 0 = the round-15 rule of rule15.py, as flown before
          'mem_shared': E('RELLOC_MEM_SHARED', '1') == '1',   # one depth memory for the rig (live/sender.py depth_memory_shared): ON by default since 8 Dec 2026; 0 = one per camera, as before
          'transport': E('RELLOC_TRANSPORT', 'ros2').strip().lower(), 'ros_domain': E('RELLOC_ROS_DOMAIN', '100').strip(), 'ros_depth': E('RELLOC_ROS_DEPTH', '128').strip(),
          'kf_hz': float(E('RELLOC_KF_HZ', '4')), 'pipe': E('RELLOC_PIPELINE', '1') == '1', 'nflight': int(E('RELLOC_NFLIGHT', '3')), 'cproc': E('RELLOC_C_PROC', '1') == '1',
@@ -207,6 +208,8 @@ def main():
                'takeoff_dz_m': C['dz'], 'parallax_floor_deg': {'until_takeoff_plus_s': C['early_s'], 'early': C['parmin_early'], 'after': C['parmin']},
                'memory': {'store_gate_deg': C['mem_gate'], 'keeps_fresh_depths': True, 'shared': C['mem_shared']}, 'log_dir': C['log_dir'], 'max_queue_s': C['max_queue_s'],
                **({'lock_rule': 'C1 (core/c1.py: one-rule family + depth-aware pool + repeated bit; explain 7.38 D8)'} if C['c1'] else {}),
+               **({'lock_rule': 'solo (core/c1.py SoloLock: one solve with st6 <= 2.5 mm + 1 mm x z; explain 7.38 D18)'} if C['solo'] else {}),
+               **({'lock_rule': 'round 15 (rule15.PeerLock)'} if not (C['c1'] or C['solo']) else {}),
                'topic_prefix': C['topic'], 'sim_time': C['sim_time'],
                'xfeat': (f'TensorRT {engine} ({how}, ' + ('DLA core ' + '+'.join(str(c) for _, c in paths.engine_parts(engine)) if all(c is not None for _, c in paths.engine_parts(engine)) else 'GPU') + ')') if engine else f'torch (batched): {how}',
                'xfeat_process': xf_own_process(engine), 'xfeat_warning': xf_unprotected(engine, xf_own_process(engine)),
@@ -424,7 +427,7 @@ def main():
                 dec['_pf'] = {'rays': round(pf.get('rays', 0.0), 1), 'gpu': round(pf.get('gpu', 0.0), 1), 'sync': round(1e3 * (time.perf_counter() - _t3), 1), 'thr': threading.current_thread().name[-4:]}
         return dec['_B']
     nd = RCV.LiveNode(codec, RX.solve, own, [], win=0.25, rule=None, clock_free=True, own_id=C['id'], rig=CAL.RIG, own_fx=cal.fx, pair_protocol=not C['graph'], maint_free=C['graph'], six_primary=C['six'],
-                      nearest_first=C['nearest'], near_min_inl=C['near_inl'], c1=C['c1'],
+                      nearest_first=C['nearest'], near_min_inl=C['near_inl'], c1=C['c1'], solo=C['solo'],
                       link_kw={'m': C['conf_cm'] / 100.0, 'd': C['conf_deg'], 'continuous': C['conf_mode'] == 'continuous', 'fuse': C['conf_fuse']},
                       maint_kw={'weight': C['maint_w'], 'withdraw_m': C['wd_cm'] / 100.0, 'withdraw_deg': C['wd_deg']})
     SQ = RCV.LiveQueue(nd)
@@ -791,7 +794,7 @@ def main():
             ninl=stt.get('ninl'), ninl_raw=stt.get('ninl_raw'), amb=stt.get('amb'), sy=stt.get('sy'), st=stt.get('st'), z=z, npairs=stt.get('npairs'),
             v4=None if s is None else [s['v_yaw'], s['v_x'], s['v_y'], s['v_z']], w6=None if s is None else s['w6'], x6=None if s is None else s['x6'],
             p_peer=None if s is None else s['p_peer'], err=stt.get('error'), **extra)
-        if not was and p.lock.locked: log('lock', peer=pid, members=[[int(m['i']), int(m['j'])] for m in p.lock.members], e4=p.maint.est, e6=p.m6.est, **({'lock_kind': p.lock.kind} if C['c1'] else {}))   # not 'kind': log()'s event name
+        if not was and p.lock.locked: log('lock', peer=pid, members=[[int(m['i']), int(m['j'])] for m in p.lock.members], e4=p.maint.est, e6=p.m6.est, **({'lock_kind': p.lock.kind} if (C['c1'] or C['solo']) else {}))   # not 'kind': log()'s event name
         if was and not p.lock.locked: log('withdraw', peer=pid)
         if was != p.lock.locked and GR is not None: GFORCE[0] = True
         publish(pid, t2)

@@ -203,7 +203,7 @@ class Node:
     def __init__(self, codec, solve_fn, own, own_times, win=0.25, deadline=0.010, rule=None, clock_free=True, lat_min=0.09, pf_gate=0, prefilter=None,
                  own_id=None, vote=None, set_dir=None, rig='drone4', set_rig=None, set_health=None, own_fx=None, maint_period=1.0, maint_tol=0.1, maint_late=0.15,
                  deadline_cap=0.19, deadline_margin=0.005, cand_cap=None, clock_win=10.0, kf_ttl=1.0, repair=True, buf_max=64, pair_protocol=True, link_kw=None,
-                 maint='blend', maint_kw=None, maint_free=False, c1=False):
+                 maint='blend', maint_kw=None, maint_free=False, c1=False, solo=False):
         # round 20: maint = the post-lock estimator of every peer added without its own. 'blend' = rule15.Maintenance (0.7 blend, 1 packet/s;
         # the configuration of every replayed number and parity test). 'kalman' = rule15.KalmanMaintenance (filter with an adaptive solve
         # rate: every keyframe after a (re)lock until converged, then 1 packet/s). maint_kw: extra options of that class.
@@ -228,6 +228,10 @@ class Node:
         # 2026-12-10 (RELLOC_C1): the C1 lock rule (core/c1.py) in place of rule15.PeerLock while searching; maintenance, pair protocol and graph
         # mode unchanged. The repeated bits of each peer keyframe arrive in their own datagram (on_bits) and go with the decoded keyframe.
         self.c1 = bool(c1)
+        # 2026-12-10 (RELLOC_SOLO, the node's default; relloc_node passes it): the SOLO rule (core/c1.py SoloLock; explain 7.38 D18) in place of
+        # rule15.PeerLock while searching, unless C1 is on; maintenance, pair protocol and graph mode unchanged. The solves carry C1's
+        # per-solve fields (c1_fields: st6, amb_8_03). Off here by default: a Node built without solo=True keeps the round-15 rule.
+        self.solo = bool(solo) and not self.c1
     def add_peer(self, pid, calib, maint=None, rig=None, codec=None):
         rig = rig or self.rig; rule = self.rule if rig == self.rig else rule15.RULES15[rule15.RIG_OF[rig]]
         assert codec is not None or rig == self.rig, 'a peer of another rig needs its own codec (image size -> pixel bits)'
@@ -237,6 +241,9 @@ class Node:
         if self.c1:
             import c1 as _C1
             self.peers[pid].lock = _C1.Lock(); self.peers[pid].bits = {}
+        elif self.solo:
+            import c1 as _C1
+            self.peers[pid].lock = _C1.SoloLock()
     def on_bits(self, dgram, t):
         """C1: a peer's repeated-bit datagram (packet_codec Codec.decode_bits), kept until its keyframe is decoded (2 s at most)."""
         m = PC.Codec.decode_bits(dgram)
@@ -368,7 +375,7 @@ class Node:
         v = rule15.vio_world_estimate(pose_i, (h['roll'], h['pitch'], h['yaw'], h['x'], h['y'], h['z']), x6)
         s = {'ok': st['ok'], 'ninl': st['ninl'], 'ninl_raw': st['ninl_raw'], 'amb': st['amb'], 'sy': st['sy'], 'st': st['st'], 'i': i, 'j': h['kf'],
              'h_x': 0.0, 'v_yaw': v[0], 'v_x': v[1], 'v_y': v[2], 'v_z': v[3], 'p_peer': (h['x'], h['y'], h['z']), 'epoch': h['epoch'], 'own_epoch': self.own_epoch}
-        if self.c1: c1_fields(s, st, pose_i, h, t_i, dec.get('tp'))
+        if self.c1 or self.solo: c1_fields(s, st, pose_i, h, t_i, dec.get('tp'))
         return st, s
     def vote_message(self, t):
         """datagram with this drone's depth-ratio summaries (broadcast at ~1 Hz when a vote is used)."""

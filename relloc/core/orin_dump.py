@@ -22,6 +22,7 @@ from modules.xfeat import XFeat
 from scipy.spatial.transform import Rotation as Rot
 E = os.environ.get; PAIR = None   # round 15: importable (node15.py); the grid dump runs in main()
 C1 = E('RELLOC_C1', '0') == '1'   # 2026-12-10: the C1 lock rule's extras per solve (core/c1.py): amb_8_03, cf_med, the pool input st['c1'], st['thr']; off = unchanged
+SOLO = E('RELLOC_SOLO', '1') == '1' and not C1   # 2026-12-10: the default lock rule (core/c1.py SoloLock) needs amb_8_03, the SOLO line's margin; RELLOC_SOLO=0 = as before
 os.environ.setdefault('LG_LAYERS', '5'); ITERS = int(E('ITERS', '150')); WIN = float(E('WIN', '0.25')); OFFSTEP = int(E('OFFSTEP', '4')); HMAX = float(E('HMAX', '5'))
 MINCONF = float(E('MINCONF', '0.1')); THR = float(E('THR', '0.6')); MININL = int(E('MININL', '30')); WQ = float(E('WQ', '0.3'))   # round 16: MININL 30 as every round-15 dump (min over rule15.RULES15 floors)
 CAMPAIRS = int(E('CAMPAIRS', '6')); MIN_MNN = int(E('MIN_MNN', '15')); PAIRSEL = E('PAIRSEL', 'rel'); REL = float(E('REL', '0.5')); TAGX = E('TAGX', '')
@@ -303,7 +304,7 @@ def ransac_amb(corr, w, cap=None):
     far = (dyaw > 3.0) | (dt > 0.3); second = float(sc[far].max()) if far.any() else 0.0
     amb_x = {}
     if cap is not None: cap['Hh'] = Hh; cap['sc'] = sc
-    if C1: f8_ = (dyaw > 8.0) | (dt > 0.3); amb_x['amb_8_03'] = (float(sc[f8_].max()) if f8_.any() else 0.0) / max(best, 1.0)   # C1: the margin's rival radius (od_pool RADII)
+    if C1 or SOLO: f8_ = (dyaw > 8.0) | (dt > 0.3); amb_x['amb_8_03'] = (float(sc[f8_].max()) if f8_.any() else 0.0) / max(best, 1.0)   # C1: the margin's rival radius (od_pool RADII)
     for px_ in ZSET_PX:   # round 15: margin z of the RANSAC table at other test thresholds (online GT-free threshold selection, rig15.THR_SET_PX)
         sc_ = SJ.count(corr, Ht, px_ * THR / THR_PX if THR_PX > 0 else px_ * 0.6 / 2.64).cpu().numpy(); b_ = int(np.argmax(sc_)); v_ = Hh[b_]; bb_ = float(sc_[b_])
         dy_ = np.abs(np.degrees(np.arctan2(Hh[:, 1] * v_[0] - Hh[:, 0] * v_[1], Hh[:, 0] * v_[0] + Hh[:, 1] * v_[1]))); dt_ = np.linalg.norm(Hh[:, 2:5] - v_[2:5], axis=1)

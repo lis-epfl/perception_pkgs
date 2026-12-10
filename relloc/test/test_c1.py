@@ -170,4 +170,19 @@ BS = c1.BitSender('cpu'); BS.epoch = 3; BS.prev = [(G, X)]
 BS.bits(None, [], [], epoch=3); n_same = len(BS.prev); BS.bits(None, [], [], epoch=4); n_new = len(BS.prev)
 check('epoch', n_same == 2 and n_new == 1 and len(BS.prev[0][0]) == 0, f'(window after a keyframe: same epoch {n_same}, new epoch {n_new})')
 
+# ---------------------------------------------------------------------------------------------------------------- the SOLO rule (SoloLock)
+def sv(st6, nraw=60, amb=0.6, ok=1, v=(30.0, 1.0, 2.0, 0.5), **kw):
+    return dict(ok=ok, v_yaw=v[0], v_x=v[1], v_y=v[2], v_z=v[3], ninl=50, ninl_raw=nraw, amb_8_03=amb, st6=st6, i=3, j=26, t=0.0, **kw)
+z0 = c1.zmargin8(sv(0.004)); line = 0.0025 + 0.001 * z0
+L = c1.SoloLock(); r_above = L.add(sv(line + 1e-4)); r_on = L.add(sv(line - 1e-4, v=(31.0, 1.1, 2.1, 0.4)))
+ok_lock = r_above is None and r_on is not None and L.kind == 'solo' and len(L.members) == 1 and np.allclose(r_on, [31.0, 1.1, 2.1, 0.4])
+ok_final = L.add(sv(0.0, v=(50.0, 9.0, 9.0, 9.0))) is r_on or np.allclose(L.add(sv(0.0, v=(50.0, 9.0, 9.0, 9.0))), r_on)
+L2 = c1.SoloLock(); bad = [L2.add(sv(0.001, ok=0)), L2.add(sv(0.001, v=(np.nan, 0, 0, 0))), L2.add({k: v for k, v in sv(0.001).items() if k != 'st6'}), L2.add(None)]
+ok_gates = all(x is None for x in bad) and not L2.locked
+L3 = c1.SoloLock(); ok_margin = L3.add(sv(0.0060, nraw=400, amb=0.2)) is not None          # a large margin raises the line (z ~ 14.6 -> 17.1 mm)
+L.reset(); ok_reset = not L.locked and L.estimate is None and L.members == []
+check('solo', ok_lock and ok_final and ok_gates and ok_margin and ok_reset,
+      f'(line at z {z0:.1f}: {1000 * line:.2f} mm; above the line no lock, on it a lock with the solve\'s own estimate {ok_lock}; locked stays {ok_final}; '
+      f'no pose / NaN / no sigma / None refused {ok_gates}; margin raises the line {ok_margin}; reset {ok_reset})')
+
 print('ALL PASSED' if not FAIL else f'FAILED: {FAIL}'); sys.exit(1 if FAIL else 0)

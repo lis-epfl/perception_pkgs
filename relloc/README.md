@@ -52,7 +52,8 @@ Raw UDP instead of ROS 2: `export RELLOC_TRANSPORT=udp RELLOC_DEST=192.168.1.106
 | `RELLOC_PARMIN_DEG` | 6 | the floor after the change |
 | `RELLOC_MEM_GATE_DEG` | 8 | a keyframe becomes a camera's depth memory only when at least 100 of its points reach this parallax, and only those points are stored. 0 = no gate |
 | `RELLOC_MEM_SHARED` | 1 | one depth memory for the rig (the default since 8 Dec 2026): a camera with fewer than 100 fresh points matches against the stored points of all cameras, not only its own, so a yaw in a hover keeps the depths (each stored point goes to one keypoint at most; section "Take-off and parallax floor"). 0 = one memory per camera, the behaviour before |
-| `RELLOC_C1` | 0 | 1 = the C1 lock rule (section "The C1 lock rule"): the single-solve rule with C1's numbers, a depth-aware pool of the last 5 s of matches, and a repeated-texture bit that each drone sends in one extra datagram per keyframe. 0 = the round-15 rule of `rule15.py`, as flown. Turn it on on every drone at once |
+| `RELLOC_C1` | 0 | 1 = the C1 lock rule (section "The C1 lock rule"): the single-solve rule with C1's numbers, a depth-aware pool of the last 5 s of matches, and a repeated-texture bit that each drone sends in one extra datagram per keyframe. 0 = the rule set by `RELLOC_SOLO`. Turn it on on every drone at once |
+| `RELLOC_SOLO` | 1 | with `RELLOC_C1=0`: 1 = the SOLO lock rule (section "The SOLO lock rule", the default since 10 Dec 2026): one solve whose 6-DoF translation sigma is <= 2.5 mm + 1 mm x its margin locks. 0 = the round-15 rule of `rule15.py`, as flown before |
 | `RELLOC_XFEAT_ENGINE` | auto | `auto`: XFeat's backbone runs on both DLA cores, two images on each (`~/relloc_engines/xfeat_b2n_800x1280_dla0_int8.engine` + `..._dla1_int8.engine`, from `build_xfeat_engine.py --dla`; else the pair built before 1 Dec 2026, `xfeat_b2_...`, whose helper process then runs above the VIO: `RELLOC_XFEAT_PROC`) when both exist; else on DLA core 0 alone (`xfeat_b4n_800x1280_dla0_int8.engine`, `--dla --single`, or the older `xfeat_b4_...`); else on the GPU (`xfeat_b4_800x1280_fp16.engine`, `build_xfeat_engine.py`); else in PyTorch with a warning. An engine that does not load falls back to the next. `dla2` / `dla` / `gpu`: that engine (required); `torch`: PyTorch; a path, or two joined by `+`: those engines (a file name with `_dla<k>` runs on DLA core k) |
 | `RELLOC_DLA_CORE` | from the engine name | the DLA core of a single DLA engine (0 or 1) |
 | `RELLOC_KF_HZ` | 4 | keyframes per second (the image sets on a 1/RELLOC_KF_HZ grid: at 30 Hz cameras 4 Hz keeps 7 and 8 sets apart in turn). 5 = before 2026-11-30 |
@@ -556,6 +557,16 @@ short of fresh points; with every store full (1500 points per camera) 21.7 -> 50
 by pure rotation (no real hover with a yaw has been recorded), and the memory still makes no new depth in a hover, so once the VIO's yaw
 has drifted about 1 deg since the store its matches can be look-alikes. It changes only what a drone sends, so drones with either setting
 can fly together. `RELLOC_MEM_SHARED=0` gives one memory per camera (the behaviour before 8 Dec 2026).
+
+## The SOLO lock rule (RELLOC_SOLO, on by default)
+
+Since 10 Dec 2026 the node searches with the SOLO rule (`core/c1.py` `SoloLock`; relloc2 `review24/explain/relloc_explained.txt`
+7.38 D12 and D18): a solve locks the peer when it has a valid pose and its 6-DoF translation sigma `st6` is at most
+2.5 mm + 1 mm x z, z = its RANSAC margin over the best pose more than 8 deg / 0.3 m away (`amb_8_03`). The same two numbers on every
+rig, in place of the round-15 rule's per-rig consensus and solo tiers. Maintenance, the pair protocol and graph mode run as before.
+Replays at 4 Hz on the same served solves (correct / wrong locks > 20 cm): our drones 6,463 / 0 against the round-15 rule's 6,517 / 1,
+median lock time 0.37 s for both, p90 0.74 against 0.61 s; TUM-VI 4,681 / 5 against 4,595 / 10; EuRoC Machine Hall 5.0 against 11.5 %
+wrong, Vicon room 2 0.74 against 5.6 %. `RELLOC_SOLO=0` restores the round-15 rule; `RELLOC_C1=1` overrides both.
 
 ## The C1 lock rule (RELLOC_C1, off by default)
 
