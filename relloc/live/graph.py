@@ -44,7 +44,8 @@ drones' heartbeats (their edges), and, on an ad-hoc network, the signal of each 
               fewest edges, 'conf' the path whose worst edge is best. The status 'sigma' is the plain summed sigma in every mode but 'conf'.
   sigma       of an edge on a PATH: 3 cm x clip(lock's median yaw sigma / 0.05, 0.5, 3) + 0.25 cm per second since the last refresh
               (assumed model; no longer what a failed loop goes by).
-  merge       (Cfg.merge, RELLOC_GRAPH_MERGE=1; off by default; relloc2 explain 8.47-8.52, 15 Dec 2026) the transforms come from ALL
+  merge       (Cfg.merge, False here; the node sets it unless RELLOC_GRAPH_MERGE=0: its default since 15 Dec 2026; relloc2 explain
+              8.47-8.54) the transforms come from ALL
               live locks at once instead of one path, and nothing else in the list above is used for them: no loop test (no lock is
               dropped or ignored because of a triangle), no checked mark in the transforms, no path. Every merge_period (0.2 s), and
               at once when a lock is made or gone (a refreshed lock's value enters at the next 0.2 s):

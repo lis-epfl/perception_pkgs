@@ -309,9 +309,11 @@ the keyframe was decoded; `dup`, `stale`, `bad`).
 
 On by default since 4 Dec 2026 (`RELLOC_GRAPH=1`, needs `RELLOC_TRANSPORT=ros2`, the default transport). `RELLOC_GRAPH=0` = pair mode,
 the default before: every drone subscribes to every other drone's keyframes, searches every peer, and the pair protocol gives
-`confirmed` / `transform_confirmed` (graph mode: `transform_confirmed` while every edge on the path is checked, see Two-way check). In graph mode
-each drone runs the shared-lock graph decided on 17-18 Nov 2026 (relloc2
-explain 8.11), with best-guess settings: the strategy study that was to choose them was paused (30 Nov).
+`confirmed` / `transform_confirmed` (graph mode: see Merge mode below; with `RELLOC_GRAPH_MERGE=0` while every edge on the path is checked,
+see Two-way check). In graph mode each drone runs the shared-lock graph decided on 17-18 Nov 2026 (relloc2 explain 8.11), with best-guess
+settings: the strategy study that was to choose them was paused (30 Nov). Since 15 Dec 2026 its transforms come by default from merge mode
+(below: all live locks at once, `RELLOC_GRAPH_MERGE=1`); the paths, the loop test and the checked marks of the transforms described here
+are what `RELLOC_GRAPH_MERGE=0` uses. Topics, heartbeats, locks, ranking, jobs and the two-way check are the same in both.
 
 - **Topics** (in `RELLOC_ROS_DOMAIN`): `/relloc/ctl/d<id>` carries the calibration (once per second) and the heartbeat, and every drone
   subscribes to every other drone's (no pair-protocol messages in graph mode: see Two-way check). `/relloc/kf4/d<id>` carries every keyframe, `/relloc/kf1/d<id>` every 4th (about 1 per second).
@@ -403,9 +405,10 @@ explain 8.11), with best-guess settings: the strategy study that was to choose t
     1.58 s after the first packet, 4.2 / 7.2 cm (p50 / p90) both ways, no wrong lock or solve, no withdrawal. Three drones: every drone
     knew both others within 2.2 s of take-off; the triangle checks passed.
 
-### Merge mode (RELLOC_GRAPH_MERGE=1, off by default)
+### Merge mode (RELLOC_GRAPH_MERGE=1, the default since 15 Dec 2026)
 
-Added 15 Dec 2026 (relloc2 explain 8.47-8.52; review24/graphlock/limits/acc, RESULT.txt parts 11-14). With `RELLOC_GRAPH_MERGE=1` the
+Added 15 Dec 2026 (relloc2 explain 8.47-8.53; review24/graphlock/limits/acc, RESULT.txt parts 11-15), the default since the same day
+(explain 8.54); `RELLOC_GRAPH_MERGE=0` = one path per drone with the loop test, the graph mode before. With `RELLOC_GRAPH_MERGE=1` the
 graph gives the transform to every drone from ALL live locks at once instead of along one path. Locks, heartbeats, expiry, ranking,
 jobs, the maintenance and its withdrawal are as above, and the heartbeat is unchanged: drones with and without merge can fly together
 (each derives its own transforms from the same heartbeats). What changes:

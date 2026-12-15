@@ -28,9 +28,10 @@ Outputs (prefix RELLOC_TOPIC, default relloc):
   continuous two-way agreement through the heartbeats, within RELLOC_CONFIRM_CM / _DEG, re-checked at least once a second, or by a passed
   triangle) takes the place of confirmed, and
   since 4 Dec 2026 transform_confirmed carries the graph's transform while it is checked (at once and at 5 Hz).
-  Merge mode (RELLOC_GRAPH_MERGE=1, off by default; README "Merge mode"): the graph's transforms come from all live locks at once (age-weighted
-  fit, a lock beyond RELLOC_GRAPH_MERGE_CM / _DEG of it left out); no loop test; checked / transform_confirmed = the drone is tied by two
-  routes that share no lock, made of locks within RELLOC_GRAPH_MERGE_CONFIRM_CM / _DEG of the fit (default half of RELLOC_CONFIRM_CM / _DEG).
+  Merge mode (RELLOC_GRAPH_MERGE=1, the default since 15 Dec 2026; 0 = the paths and the loop test above; README "Merge mode"): the graph's
+  transforms come from all live locks at once (age-weighted fit, a lock beyond RELLOC_GRAPH_MERGE_CM / _DEG of it left out); no loop test;
+  checked / transform_confirmed = the drone is tied by two routes that share no lock, made of locks within RELLOC_GRAPH_MERGE_CONFIRM_CM /
+  _DEG of the fit (default half of RELLOC_CONFIRM_CM / _DEG).
   RELLOC_LOG_DIR/relloc_<id>_<time>.jsonl: every own keyframe, received header, solve, lock, withdraw and output change (for grading).
 Settings: environment variables, see config/relloc.env and README.md. `python3 relloc_node.py --check` prints them and exits."""
 import os, sys, json, time, threading, collections, signal, math, random
@@ -87,9 +88,10 @@ def config():
          'c_warm': int(E('RELLOC_C_WARM', '0')), 'event': E('RELLOC_EVENT_SHARE', '0') == '1', 'pose_late': E('RELLOC_POSE_LATE', '0') == '1', 'tx_dump': E('RELLOC_TX_DUMP', ''), 'rx_dump': E('RELLOC_RX_DUMP', ''), 'ray_lut': E('RELLOC_RAY_LUT', '0') == '1', 'fast_side': E('RELLOC_FAST_SIDE', '0') == '1', 'fast_side_check': E('RELLOC_FAST_SIDE_CHECK', '0') == '1', 'own_early': E('RELLOC_OWN_EARLY', '0') == '1', 'event_loop': E('RELLOC_EVENT_LOOP', '0') == '1', 'intake': E('RELLOC_INTAKE', '0') == '1', 'imu_raw': E('RELLOC_IMU_RAW', '0') == '1', 'clock_file': E('RELLOC_CLOCK_FILE', ''), 'ray_lut_check': E('RELLOC_RAY_LUT_CHECK', '0') == '1', 'prep': E('RELLOC_PREP', '0') == '1',
          'graph': E('RELLOC_GRAPH', '1') == '1', 'g_rank': E('RELLOC_GRAPH_RANK', 'auto').strip().lower(), 'g_path': E('RELLOC_GRAPH_PATH', 'sum_chk').strip().lower(),
          'g_drop': E('RELLOC_GRAPH_DROP', 'q').strip().lower(),   # the edge a failed loop drops: q = yaw sigma / sqrt(inliers), checked counts half; sigma = the rule up to 23dc835
-         # merge mode (15 Dec 2026; relloc2 explain 8.47-8.52; README "Merge mode"): OFF by default. 1 = the graph's transforms from ALL live locks at once
+         # merge mode (15 Dec 2026; relloc2 explain 8.47-8.54; README "Merge mode"): ON by default since 15 Dec 2026 (0 = paths + loop test, as before).
+         # 1 = the graph's transforms from ALL live locks at once
          # (age-weighted least squares), a lock farther than _CM / _DEG from the fit left out (0 = that limit off), no loop test, checked = two routes
-         'g_merge': E('RELLOC_GRAPH_MERGE', '0') == '1',   # its other settings are read below, only when it is on (with it off nothing new is read or checked)
+         'g_merge': E('RELLOC_GRAPH_MERGE', '1') == '1',   # its other settings are read below, only when it is on (with it off nothing new is read or checked)
          # accuracy (review24/graphlock/limits, 3 Dec 2026): pair-mode confirmation limit and mode, the fused confirmed output, the maintenance
          # blending weight and withdrawal limit (the rule up to dc17349: RELLOC_CONFIRM_CM 20, _DEG 2, _MODE once, _FUSE 0, RELLOC_MAINT_WEIGHT 0.7, RELLOC_WITHDRAW_CM 20, _DEG 2)
          'conf_cm': float(E('RELLOC_CONFIRM_CM', '7')), 'conf_deg': float(E('RELLOC_CONFIRM_DEG', '1')),
