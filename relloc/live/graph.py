@@ -104,6 +104,15 @@ def x_inverse(X):
 
 def dist3(a, b): return math.sqrt((a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2 + (a[2] - b[2]) ** 2)
 
+def _lsq(A, B):
+    """least squares A x = B for merge mode's fit, by the normal equations: 4-10x faster than np.linalg.lstsq at these sizes (tens of
+    unknowns) and accurate here (a connected graph of locks, weights within a factor of ~5); np.linalg.lstsq if that fails."""
+    try:
+        x = np.linalg.solve(A.T @ A, A.T @ B)
+        if np.isfinite(x).all(): return x
+    except np.linalg.LinAlgError: pass
+    return np.linalg.lstsq(A, B, rcond=None)[0]
+
 
 class Cfg:
     def __init__(self, **kw):
@@ -448,65 +457,93 @@ class Graph:
                 if v not in seen: seen.add(v); q.append(v)
         return True
 
+    @staticmethod
+    def _bridges(E):
+        """the indices of the locks among E that are an only tie (_only_tie), all at once: the bridges of the drones' graph (two locks of
+        one pair are two ties), by one depth-first search per group of drones (Tarjan), in time linear in the locks."""
+        adj = {}
+        for k, e in enumerate(E):
+            adj.setdefault(e.a, []).append((e.b, k)); adj.setdefault(e.b, []).append((e.a, k))
+        disc = {}; low = {}; br = set(); n = 0
+        for root in adj:
+            if root in disc: continue
+            disc[root] = low[root] = n; n += 1; st = [(root, -1, iter(adj[root]))]
+            while st:
+                u, ku, it = st[-1]
+                for v, k in it:
+                    if k == ku: continue                         # the lock that led here (another lock of the same pair is a second tie)
+                    if v in disc: low[u] = min(low[u], disc[v])
+                    else: disc[v] = low[v] = n; n += 1; st.append((v, k, iter(adj[v]))); break
+                else:
+                    st.pop()
+                    if st:
+                        p = st[-1][0]; low[p] = min(low[p], low[u])
+                        if low[u] > disc[p]: br.add(ku)          # nothing below u reaches above p but through this lock
+        return br
+
     def _two_routes(self, E):
         """the drones tied to mine by two routes that share no lock: the ones still reached when every lock that is an only tie is taken away."""
-        return set(self._reach([e for k, e in enumerate(E) if not self._only_tie(E, k)])) - {self.me}
+        br = self._bridges(E)
+        return set(self._reach([e for k, e in enumerate(E) if k not in br])) - {self.me}
 
     def _mfit(self, E, others, sg):
         """the fit of merge mode on the locks E with the position sigmas sg (m): weighted least squares over the worlds of the drones in
         others (yaw deg, x, y, z each; mine fixed). Returns ({drone: X}, each lock's distance from the fit at its peer's position (m), each
         lock's yaw difference from the fit (deg), converged). Start without any path: (1) all yaws at once (z = cos + i sin of a drone's
         yaw makes "yaw_b = yaw_a + yaw of the lock" linear: z_b = z_a exp(i yaw), mine = 1); (2) with those yaws all translations at once
-        (linear); then Gauss-Newton steps on both together until the step is below 1e-7 (deg, m): at least two, merge_iters at most."""
+        (linear); then Gauss-Newton steps on both together until the step is below 1e-7 (deg, m): at least two, merge_iters at most.
+        All locks at once as arrays (mine is drone index n, a column that is dropped); every solve by its normal equations (_lsq)."""
         c = self.c; me = self.me; n = len(others); m_ = len(E); ix = {y: k for k, y in enumerate(others)}; zero = (0.0, 0.0, 0.0)
-        pos = [self._mpos(e.b) or zero for e in E]; sy = c.merge_yaw * sg / c.sigma0
-        A = np.zeros((2 * m_, 2 * n)); b = np.zeros(2 * m_)
-        for k, e in enumerate(E):
-            w = 1.0 / sy[k]; th = math.radians(e.X[0]); ct, st = math.cos(th), math.sin(th); o = 2 * k
-            if e.b != me: i = 2 * ix[e.b]; A[o, i] += w; A[o + 1, i + 1] += w
-            else: b[o] -= w
-            if e.a != me: i = 2 * ix[e.a]; A[o, i] -= w * ct; A[o, i + 1] += w * st; A[o + 1, i] -= w * st; A[o + 1, i + 1] -= w * ct
-            else: b[o] += w * ct; b[o + 1] += w * st
+        ia = np.array([n if e.a == me else ix[e.a] for e in E], dtype=np.intp); ib = np.array([n if e.b == me else ix[e.b] for e in E], dtype=np.intp)
+        pd = {y: self._mpos(y) or zero for y in {e.b for e in E}}
+        P = np.array([pd[e.b] for e in E], dtype=float).reshape(m_, 3); XE = np.array([e.X for e in E], dtype=float).reshape(m_, 4)
+        sg = np.asarray(sg, dtype=float); sy = c.merge_yaw * sg / c.sigma0; ws = 1.0 / sg; wy = 1.0 / sy; rk = np.arange(m_)
+        th = np.radians(XE[:, 0]); ce = np.cos(th); se = np.sin(th)
+        pc = P[:, 0] + 1j * P[:, 1]; qc = (ce + 1j * se) * pc + (XE[:, 1] + 1j * XE[:, 2]); dz = (P[:, 2] + XE[:, 3]) - P[:, 2]   # the lock applied to b's position (x + i y; z)
+        # (1) the yaws: per lock z_b - z_a exp(i yaw) = 0 (real and imaginary rows), weight 1 / yaw sigma; mine (z = 1) on the right side
+        A = np.zeros((2 * m_, 2 * n + 2)); r2 = 2 * rk
+        A[r2, 2 * ib] = wy; A[r2 + 1, 2 * ib + 1] = wy
+        A[r2, 2 * ia] = -(wy * ce); A[r2, 2 * ia + 1] = wy * se; A[r2 + 1, 2 * ia] = -(wy * se); A[r2 + 1, 2 * ia + 1] = -(wy * ce)
+        b = np.zeros(2 * m_); mb = ib == n; ma = ia == n; b[r2[mb]] = -wy[mb]; b[r2[ma]] = wy[ma] * ce[ma]; b[r2[ma] + 1] = wy[ma] * se[ma]
+        A = A[:, :2 * n]
         if not (np.isfinite(A).all() and np.isfinite(b).all()): raise FloatingPointError('merge fit: input not finite')
-        z = np.linalg.lstsq(A, b, rcond=None)[0]
-        psi = {y: math.degrees(math.atan2(z[2 * ix[y] + 1], z[2 * ix[y]])) for y in others}; psi[me] = 0.0
-        A = np.zeros((m_, n)); B = np.zeros((m_, 3))
-        for k, e in enumerate(E):
-            w = 1.0 / sg[k]; q = x_apply(e.X, pos[k]); qa = x_apply((psi[e.a], 0.0, 0.0, 0.0), q); qb = x_apply((psi[e.b], 0.0, 0.0, 0.0), pos[k])
-            if e.a != me: A[k, ix[e.a]] += w
-            if e.b != me: A[k, ix[e.b]] -= w
-            B[k] = (w * (qb[0] - qa[0]), w * (qb[1] - qa[1]), w * (qb[2] - qa[2]))
-        if not np.isfinite(B).all(): raise FloatingPointError('merge fit: input not finite')
-        tau = np.linalg.lstsq(A, B, rcond=None)[0]
-        x = np.zeros(4 * n)
-        for y in others: x[4 * ix[y]] = psi[y]; x[4 * ix[y] + 1:4 * ix[y] + 4] = tau[ix[y]]
-        def T(k): return (0.0, 0.0, 0.0, 0.0) if k == me else tuple(x[4 * ix[k]:4 * ix[k] + 4])
-        def dR(th, v):   # d(Rz(th) v) / d(th in deg)
-            cc, ss = math.cos(math.radians(th)), math.sin(math.radians(th)); return math.radians(1.0) * np.array([-ss * v[0] - cc * v[1], cc * v[0] - ss * v[1], 0.0])
-        conv = False
+        z = _lsq(A, b)
+        S = np.zeros((n + 1, 4))                                   # the state: yaw deg, x, y, z per drone; row n = mine, stays zero
+        S[:n, 0] = np.degrees(np.arctan2(z[1::2], z[0::2]))
+        # (2) with those yaws the translations: Rz(yaw_a) q + t_a = Rz(yaw_b) p + t_b, weight 1 / sigma
+        zr = np.exp(1j * np.radians(S[:, 0])); d = zr[ib] * pc - zr[ia] * qc
+        At = np.zeros((m_, n + 1)); At[rk, ia] = ws; At[rk, ib] = -ws; At = At[:, :n]
+        Bt = np.empty((m_, 3)); Bt[:, 0] = ws * d.real; Bt[:, 1] = ws * d.imag; Bt[:, 2] = ws * -dz
+        if not np.isfinite(Bt).all(): raise FloatingPointError('merge fit: input not finite')
+        S[:n, 1:4] = _lsq(At, Bt)
+        # (3) Gauss-Newton on all 4 n unknowns. Residual rows per lock: 3 position (/ sigma), 1 yaw (/ yaw sigma). The Jacobian's constant
+        # entries are set once; per step only d(position) / d(yaw) of both drones: i Rz(yaw) v (rows x and y; z does not depend on the yaw)
+        J = np.zeros((4 * m_, 4 * n + 4)); r4 = 4 * rk; a4 = 4 * ia; b4 = 4 * ib; r = np.empty(4 * m_); RAD = math.radians(1.0)
+        for j in range(3): J[r4 + j, a4 + 1 + j] = ws; J[r4 + j, b4 + 1 + j] = -ws
+        J[r4 + 3, a4] = wy; J[r4 + 3, b4] = -wy
+        ya = XE[:, 0] + 180.0; ka = (1j * RAD) * ws; kb = -ka; rr = r.reshape(m_, 4); conv = False
         for it in range(max(int(c.merge_iters), 2)):
-            J = np.zeros((4 * m_, 4 * n)); r = np.zeros(4 * m_)
-            for k, e in enumerate(E):
-                p = pos[k]; Ta = T(e.a); Tb = T(e.b); q = x_apply(e.X, p); qa = x_apply(Ta, q); qb = x_apply(Tb, p); o = 4 * k
-                r[o:o + 3] = (np.array(qa) - np.array(qb)) / sg[k]; r[o + 3] = wrap(Ta[0] + e.X[0] - Tb[0]) / sy[k]
-                if e.a != me:
-                    i = 4 * ix[e.a]; J[o:o + 3, i] = dR(Ta[0], q) / sg[k]; J[o:o + 3, i + 1:i + 4] = np.eye(3) / sg[k]; J[o + 3, i] = 1.0 / sy[k]
-                if e.b != me:
-                    i = 4 * ix[e.b]; J[o:o + 3, i] = -dR(Tb[0], p) / sg[k]; J[o:o + 3, i + 1:i + 4] = -np.eye(3) / sg[k]; J[o + 3, i] = -1.0 / sy[k]
-            if not (np.isfinite(J).all() and np.isfinite(r).all()): raise FloatingPointError('merge fit: not finite')
-            dx = np.linalg.lstsq(J, -r, rcond=None)[0]; x = x + dx
+            zr = np.exp(1j * np.radians(S[:, 0])); tc = S[:, 1] + 1j * S[:, 2]
+            ra = zr[ia] * qc; rb = zr[ib] * pc; d = ((ra + tc[ia]) - (rb + tc[ib])) * ws
+            rr[:, 0] = d.real; rr[:, 1] = d.imag; rr[:, 2] = (dz + S[ia, 3] - S[ib, 3]) * ws; rr[:, 3] = ((S[ia, 0] + ya - S[ib, 0]) % 360.0 - 180.0) * wy
+            ja = ra * ka; jb = rb * kb
+            J[r4, a4] = ja.real; J[r4 + 1, a4] = ja.imag; J[r4, b4] = jb.real; J[r4 + 1, b4] = jb.imag
+            Jm = J[:, :4 * n]
+            if not (np.isfinite(Jm).all() and np.isfinite(r).all()): raise FloatingPointError('merge fit: not finite')
+            dx = _lsq(Jm, -r); S[:n] += dx.reshape(n, 4)
             if it >= 1 and float(np.max(np.abs(dx))) < 1e-7: conv = True; break
-        if not np.all(np.isfinite(x)): raise FloatingPointError('merge fit: not finite')
-        res = np.array([dist3(x_apply(T(e.a), x_apply(e.X, p)), x_apply(T(e.b), p)) for e, p in zip(E, pos)])
-        resy = np.array([abs(wrap(T(e.a)[0] + e.X[0] - T(e.b)[0])) for e in E])
-        return {y: (wrap(float(x[4 * ix[y]])), float(x[4 * ix[y] + 1]), float(x[4 * ix[y] + 2]), float(x[4 * ix[y] + 3])) for y in others}, res, resy, conv
+        if not np.all(np.isfinite(S)): raise FloatingPointError('merge fit: not finite')
+        zr = np.exp(1j * np.radians(S[:, 0])); tc = S[:, 1] + 1j * S[:, 2]; d = (zr[ia] * qc + tc[ia]) - (zr[ib] * pc + tc[ib]); d2 = dz + S[ia, 3] - S[ib, 3]
+        res = np.sqrt(d.real * d.real + d.imag * d.imag + d2 * d2); resy = np.abs((S[ia, 0] + ya - S[ib, 0]) % 360.0 - 180.0)
+        return {y: (wrap(float(S[k, 0])), float(S[k, 1]), float(S[k, 2]), float(S[k, 3])) for k, y in enumerate(others)}, res, resy, conv
 
     def _merged(self, t):
         """Cfg.merge: {drone: output} for every drone tied to mine through live locks, from all those locks at once (see 'merge' at the
         top). Redone when a lock is made or gone and every merge_period (a refreshed lock's new value enters at the next of those);
         otherwise the last result."""
-        c = self.c; lim = c.merge_pmax
-        L = [e for e in self.live_edges(t).values() if all(math.isfinite(v) for v in e.X) and max(abs(v) for v in e.X[1:4]) <= lim and math.isfinite(e.ref) and math.isfinite(e.made)]
+        c = self.c; lim = c.merge_pmax; isf = math.isfinite
+        L = [e for e in self.live_edges(t).values() if e.a != e.b and isf(e.X[0]) and isf(e.X[1]) and isf(e.X[2]) and isf(e.X[3]) and abs(e.X[1]) <= lim and abs(e.X[2]) <= lim and abs(e.X[3]) <= lim
+             and isf(e.ref) and isf(e.made)]
         R = self._reach(L); others = sorted(y for y in R if y != self.me)
         if not others:
             self.mkey = None; self.mout = {}; self.mfit = None; self.mleft = (); return self.mout
@@ -525,7 +562,9 @@ class Graph:
                     q = np.zeros(len(E))
                     if c.merge_m: q = np.maximum(q, res / c.merge_m)
                     if c.merge_deg: q = np.maximum(q, resy / c.merge_deg)
-                    k = next((int(j) for j in np.argsort(-q, kind='stable') if q[j] > 1.0 and not self._only_tie(E, int(j))), None)   # the worst lock that is not an only tie
+                    if not (q > 1.0).any(): break
+                    br = self._bridges(E)   # the worst lock that is not an only tie
+                    k = next((int(j) for j in np.argsort(-q, kind='stable') if q[j] > 1.0 and int(j) not in br), None)
                     if k is None: break   # (an only tie has no residual in a converged fit; in one that has not converged it is skipped, never cut)
                     left.append((E[k], float(res[k]), float(resy[k]))); E = E[:k] + E[k + 1:]; sg = np.delete(sg, k)
                     X, res, resy, conv = self._mfit(E, others, sg)
@@ -538,12 +577,15 @@ class Graph:
             msg = repr(ex)[:200]
             if msg != self.mfail[0] or t - self.mfail[1] >= 1.0: self.mfail = (msg, t); self.log('graph_merge_fail', err=msg, locks=len(E))
         cm = c.merge_conf_m if c.merge_conf_m is not None else 0.5 * c.pair_m; cd = c.merge_conf_deg if c.merge_conf_deg is not None else 0.5 * c.pair_deg
-        two = self._two_routes([e for e, r_, y_ in zip(E, res, resy) if r_ <= cm and y_ <= cd]) if ok else set(); R2 = self._reach(E)
+        two = self._two_routes([e for e, r_, y_ in zip(E, res.tolist(), resy.tolist()) if r_ <= cm and y_ <= cd]) if ok else set(); R2 = self._reach(E)
         rms = float(np.sqrt(np.mean(res ** 2))) if len(res) else 0.0
-        own = {e.b for e in E if e.a == self.me}; adopted = {e.a for e in E if e.b == self.me}; out = {}
+        own = {e.b for e in E if e.a == self.me}; adopted = {e.a for e in E if e.b == self.me}; mine = {}; out = {}
+        for e in E:   # the locks between mine and each drone, in the order of E
+            if e.a == self.me: mine.setdefault(e.b, []).append(list(e.eid))
+            elif e.b == self.me: mine.setdefault(e.a, []).append(list(e.eid))
         for y in others:
             out[y] = {'X': X[y], 'hops': R2[y][0], 'kind': 'own' if y in own else ('adopted' if y in adopted else 'chained'), 'checked': y in two, 'sigma': rms,
-                      'edges': [list(e.eid) for e in E if (e.a == self.me and e.b == y) or (e.a == y and e.b == self.me)], 'locks': len(E), 'left_out': len(left)}
+                      'edges': mine.get(y, []), 'locks': len(E), 'left_out': len(left)}
         lo = tuple(sorted(e.eid for e, _, _ in left))
         if ok and lo != self.mleft:   # logged when the locks left out change, not at every fit (a failed fit says nothing about them)
             self.mleft = lo; self.cnt['merge_left_out'] += int(bool(lo))

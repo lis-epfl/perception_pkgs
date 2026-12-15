@@ -219,6 +219,13 @@ def main():
           and perr(o[3]['X'], G.x_compose(true_X(W, 0, 1), shifted(true_X(W, 1, 3), dx=2.0)), P[3]) < 1e-6 + TOL, {k: (v['kind'], v['checked'], v['left_out']) for k, v in o.items()})
     E = [G.Edge(0, 1, T0, 0, 0, 0.05, (0, 1), False, 0, 0), G.Edge(1, 2, T0, 0, 0, 0.05, (1, 1), False, 0, 0), G.Edge(2, 1, T0, 0, 0, 0.05, (2, 1), False, 0, 0)]
     check('_only_tie: the single lock of a pair is one, each of two locks of a pair is not', G.Graph._only_tie(E, 0) and not G.Graph._only_tie(E, 1) and not G.Graph._only_tie(E, 2))
+    rb = random.Random(7); bad = 0; tot = 0
+    for _ in range(500):   # the fit's one search for all only ties (_bridges, Tarjan) against one search per lock (_only_tie)
+        nv = rb.randint(2, 9); Er = []
+        for _ in range(rb.randint(1, 20)):
+            a = rb.randrange(nv); b = rb.randrange(nv - 1); b = b + 1 if b >= a else b; Er.append(G.Edge(a, b, T0, 0, 0, 0.05, (a, len(Er)), False, 0, 0))
+        br = G.Graph._bridges(Er); tot += len(Er); bad += sum((k in br) != G.Graph._only_tie(Er, k) for k in range(len(Er)))
+    check('_bridges (one search for all locks) = _only_tie (one search per lock), 500 random groups of 2-9 drones with parallel locks', bad == 0 and tot > 2000, (bad, tot))
 
     # ---- a loop of three locks, 33 cm open: each lock stays within its 15 cm, all kept; not checked (11 cm from the fit); checked with wide confirmation limits
     for kw, want_ in (({}, False), ({'merge_conf_m': 0.15, 'merge_conf_deg': 1.0}, True)):

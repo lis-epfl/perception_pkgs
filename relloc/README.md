@@ -438,10 +438,15 @@ jobs, the maintenance and its withdrawal are as above, and the heartbeat is unch
   out changes (owner, lock id, drone, distance, yaw difference, drones with two routes); `output_graph` at a change of route, mark or
   locks and every `RELLOC_GRAPH_MERGE_LOG_S` (1 s; 0 = every fit). Start record: `graph.merge`; status: `graph.merge`. With
   `RELLOC_6DOF=1` the primary transform of an own lock stays that lock's 6-DoF estimate.
-- **Cost** (workstation, one core, Python; NOT measured on the Orin): the graph step takes 11 / 21 / 27 ms per second of flight per
-  drone with 6 / 10 / 10 drones holding 2 / 2 / 3 own locks each (merge off: 2.6 / 3.9 / 4.7 ms), 41 ms with one persistent wrong lock
-  (each lock left out costs one more fit), 39 ms with 16 drones; 5 fits per second; the outputs change about twice as often as without
-  merge (each fit moves every transform a little), so `publish_graph` runs about twice as often.
+- **Cost** (Orin NX, one core at 1.98 GHz, single-threaded BLAS; the graph step alone, N drones each holding K own locks refreshed
+  once a second, 20 steps and 10 heartbeats a second): ms of CPU per second of flight per drone, merge off / on: 4 drones with 2 locks
+  each 3.5 / 7.5, 6 drones 4.8 / 8.6, 10 drones 7.7 / 11.1 (3 locks each 9.7 / 12.7; one 40-cm wrong lock 7.3 / 18.0: each lock left
+  out costs one more fit), 16 drones 12.5 / 15.7; one fit 1.0 / 1.4 / 2.0 ms with 4 / 10 / 16 drones, 5 fits a second. Live on the
+  Orin (three nodes of session s1 on one board): 8.4-11.6 ms per second per node with merge, 5.4-6.5 without. The first version
+  (c68e80b) took 13.2 / 19.8 / 35.5 / 47.3 / 70.5 / 65.9 ms in the same cases; since then the fit runs on arrays, every solve by its
+  normal equations (np.linalg.lstsq only as a fallback) and the only ties come from one bridge search, with the same outputs to
+  rounding (relloc2 explain 8.53). The outputs change more often than without merge (each fit moves every transform a little: 4.8-6.5
+  against 0.8-1.6 times a second per node with three drones), so `publish_graph` runs more often.
 - **What it was tested on.** Replays of recorded solves through the lock rule, the maintenance and this graph code (relloc2
   review24/graphlock/limits/acc; six drones from three recordings of session s1, 17-s encounters; all six from the start / arrivals
   staggered over 8 s; limits and age rate chosen on one seed, numbers below from the other):
@@ -458,12 +463,18 @@ jobs, the maintenance and its withdrawal are as above, and the heartbeat is unch
     fewer wrong transforms (1.1 / 0.5 against 13.5 / 7.2 s).
   - this code against the tested prototype on 4.3 million graded transforms: within 0.017 mm, except 58 transforms at 45 instants
     where a drone's only ties were two disagreeing locks and the two versions dropped a different one (none of them confirmed); the
-    fit without a path equals the fit started from the best path within 0.04 mm on 215,469 fits.
+    fit without a path equals the fit started from the best path within 0.04 mm on 215,469 fits. The faster fit (15 Dec) against
+    c68e80b on the same replays: the same marks in all 5.06 million rows, the same graded errors except 17 rows (12 encounters, wrong
+    locks with staggered arrivals) where two disagreeing locks of the same age tie exactly and the two codes leave out a different one
+    (none confirmed).
 - **Live** (15 Dec, workstation, four nodes of session s1 on localhost, ROS 2, test-only GPU settings, four runs each way; two live runs
   of the same code differ in the locks they make, so pairs are compared): no error, no failed fit; more than 10 cm off 15.8 / 15.8 /
   15.8 / 9.3 % without merge and 9.5 / 6.6 / 0.3 / 9.7 % with it (most runs make one lock 21 cm off); more than 20 cm 0.3 % in every
   run without, 0 % in every run with; confirmed 87-96 % of the time without, 67-89 % with (four drones give fewer second routes than
-  six). Not measured: the Orin (compute, timing), a flight.
+  six). On the Orin NX (15 Dec; three live nodes of session s1 on one board, GPU at 612 MHz, ROS 2, engines by auto; two runs each of
+  merge off, merge on with c68e80b and merge on with the faster fit): no error, no failed fit, nothing more than 20 cm off; more than
+  10 cm off 1.8 / 3.6 % without merge, 0.9 / 1.4 / 2.0 / 1.6 % with; confirmed 95.9 / 96.7 % of the time without, 92.0-96.3 % with.
+  Not done: a flight.
 - **Known weak points.**
   - Two disagreeing locks as a drone's only ties: no majority. The fit follows the fresher lock: right after a jump of a VIO, wrong
     when a wrong lock keeps being made anew (a look-alike place); with two equally fresh locks the choice is arbitrary. Never seen on
