@@ -44,6 +44,37 @@ drones' heartbeats (their edges), and, on an ad-hoc network, the signal of each 
               fewest edges, 'conf' the path whose worst edge is best. The status 'sigma' is the plain summed sigma in every mode but 'conf'.
   sigma       of an edge on a PATH: 3 cm x clip(lock's median yaw sigma / 0.05, 0.5, 3) + 0.25 cm per second since the last refresh
               (assumed model; no longer what a failed loop goes by).
+  merge       (Cfg.merge, RELLOC_GRAPH_MERGE=1; off by default; relloc2 explain 8.47-8.52, 15 Dec 2026) the transforms come from ALL
+              live locks at once instead of one path, and nothing else in the list above is used for them: no loop test (no lock is
+              dropped or ignored because of a triangle), no checked mark in the transforms, no path. Every merge_period (0.2 s), and
+              at once when a lock is made or gone (a refreshed lock's value enters at the next 0.2 s):
+                locks    the drones tied to mine through live locks (a plain search); between them the newest lock of every owner
+                         on every drone, both directions of a pair as two locks
+                weight   a lock's position sigma = 3 cm + merge_age (1 cm/s) x the time since its last refresh, its yaw sigma
+                         merge_yaw (0.3 deg) per 3 cm of that: a lock nobody refreshes fades, a fresh one counts fully at once
+                fit      weighted least squares over the drones' worlds (yaw, translation; mine fixed): a lock a <- b asks that b's
+                         current position maps to the same point through a and through b, and that the yaws add up. Started from
+                         two linear solves (all yaws on the unit circle, then all translations), then Gauss-Newton until the step
+                         is below 1e-7 (merge_iters, 10, at most). Where the locks give one route only, the transform is the chain
+                         of those locks.
+                limits   the lock farthest beyond its limit (distance from the fit at its peer's position / merge_m (15 cm), or yaw
+                         from the fit / merge_deg (1 deg), the larger) is left out and the fit redone, one lock at a time (merge_rounds,
+                         16, at most per fit). A lock left
+                         out is not dropped: it is tried again at every fit. A lock that is the only tie of a drone is never left out.
+                checked  (-> transform_confirmed) a drone is tied to mine by two routes that share no lock, made of locks within
+                         merge_conf_m / merge_conf_deg of the fit (RELLOC_GRAPH_MERGE_CONFIRM_CM / _DEG; None = HALF the two-way
+                         limits pair_m / pair_deg = RELLOC_CONFIRM_CM / _DEG: 3.5 cm, 0.5 deg; two locks of a pair that far from
+                         their mean are 7 cm / 1 deg apart, the two-way check's limit). So a
+                         transform is not confirmed when it hangs on one lock, on a choice between two (relloc2 explain 8.51:
+                         with two disagreeing locks the fit follows the fresher one, which can be the wrong one), or on locks
+                         that the fit keeps but that do not agree closely (a loop of three locks can spread 40 cm so that each
+                         stays within 15 cm).
+                safety   positions that are unknown, not finite or beyond merge_pmax count as the origin; locks with such values
+                         are not used; a fit that fails or does not converge is replaced by the last good one (merge_keep s),
+                         then by the chain along the freshest locks, with nothing checked (log graph_merge_fail).
+              The two-way check still sets the heartbeat's mark (drones without merge read it); jobs, heartbeats, expiry, the
+              maintenance and the withdrawal are unchanged. Replayed on six-drone encounters (relloc2 review24/graphlock/limits/acc;
+              README "Merge mode").
 Best-guess settings (the strategy study was paused, 30 Nov): path 'sum', loop 25 cm / 2 deg (correct drone triangles: p99 10.9 cm /
 0.57 deg, graph study Table 3; margin for 10 s of unrefreshed drift; 20 cm / 2 deg since 4 Dec 2026, provisional: a passed triangle now
 feeds transform_confirmed; correct triangles in the replays: our drones p99 11.6 cm, largest 18 cm), hysteresis 3 dB (heading alone moves the signal 3-6 dB), signal
@@ -81,6 +112,10 @@ class Cfg:
         self.sigma0 = 0.03; self.drift = 0.0025; self.sy_ref = 0.05; self.drop_list_s = 2.0; self.tau_sig = 1.0; self.radio_if = ''
         self.pair_m = 0.07; self.pair_deg = 1.0; self.pair_period = 1.0; self.event = False   # event: step at once on a lock / a heartbeat with changed edges
         self.drop = 'q'; self.chk_w = 0.5                             # the edge a failed loop drops: 'q' (see loops above) or 'sigma'
+        # merge (see the top): limits in m / deg (None or 0 = that limit off), age rate in m/s, yaw sigma (deg) of a lock at sigma0
+        self.merge = False; self.merge_m = 0.15; self.merge_deg = 1.0; self.merge_age = 0.01; self.merge_yaw = 0.3; self.merge_period = 0.2
+        self.merge_conf_m = None; self.merge_conf_deg = None   # 'checked': a lock counts as a route within this of the fit (None = half the two-way limits pair_m / pair_deg)
+        self.merge_pmax = 1.0e4; self.merge_iters = 10; self.merge_rounds = 16; self.merge_keep = 2.0   # sanity bound (m), Gauss-Newton steps, locks left out per fit at most, s a last good fit stands in for a failed one
         for k, v in kw.items():
             if not hasattr(self, k): raise AttributeError(k)
             setattr(self, k, v)
@@ -186,6 +221,8 @@ class Graph:
         self.heard = {}; self.top = []; self.S = []; self.U = []; self.own = {}; self.ownkey = {}; self.lid = 0
         self.black = {}; self.ses_of = {}; self.dropped = {}; self.pos = (0.0, 0.0, 0.0); self.epoch = 0; self.out = {}; self.wants = None
         self.t_hb = -INF; self.hb_now = False; self.cnt = collections.Counter(); self.last = {}; self.pmemo = {}; self.dirty = False
+        self.mkey = None; self.mout = {}; self.mfit = None; self.mleft = ()   # merge: the last fit (its locks and slot, its outputs, its locks with their residuals, the locks it left out)
+        self.mgood = None; self.mfail = (None, -INF)                        # merge: the last good fit (time, outputs); the last failure logged (text, time)
 
     # ---------------- own edges: a mirror of node15's locks
     def sync_own(self, t):
@@ -365,6 +402,155 @@ class Graph:
                         else: self.black[w.eid] = t
                         return
 
+    # ---------------- merge mode (Cfg.merge): the transforms from all live locks at once
+    def _pos(self, x):
+        """drone x's latest position in its own VIO world (mine; another drone's from its heartbeat), or None."""
+        if x == self.me: return self.pos
+        h = self.heard.get(x); return None if h is None else h['pos']
+
+    def _mpos(self, x):
+        """the position the fit takes for drone x: _pos, or None when it is unknown, not finite or absurd (a VIO that ran away): that
+        drone's locks are then compared at the origin of its world, and nothing of it can spoil the other drones' transforms."""
+        p = self._pos(x)
+        try: return tuple(float(v) for v in p) if (p is not None and len(p) == 3 and all(math.isfinite(v) and abs(v) <= self.c.merge_pmax for v in p)) else None
+        except (TypeError, ValueError): return None
+
+    def _reach(self, E):
+        """the drones tied to mine through the locks E, by a plain search without costs: {drone: (locks away, (the drone before, the lock))}."""
+        adj = {}
+        for e in E:
+            adj.setdefault(e.a, []).append((e.b, e)); adj.setdefault(e.b, []).append((e.a, e))
+        R = {self.me: (0, None)}; q = collections.deque([self.me])
+        while q:
+            u = q.popleft()
+            for v, e in adj.get(u, ()):
+                if v not in R: R[v] = (R[u][0] + 1, (u, e)); q.append(v)
+        return R
+
+    def _chain(self, R):
+        """{drone: X} composed along the search tree R of _reach: the transforms where the locks give one route only."""
+        X = {self.me: (0.0, 0.0, 0.0, 0.0)}
+        for y in sorted(R, key=lambda k: (R[k][0], k)):
+            if y != self.me: u, e = R[y][1]; X[y] = x_compose(X[u], e.X_from(y, u))
+        del X[self.me]; return X
+
+    @staticmethod
+    def _only_tie(E, k):
+        """is lock k the only tie between its two drones among the locks E (leaving it out would cut the drones in two groups)?"""
+        a, b = E[k].a, E[k].b; adj = {}
+        for j, e in enumerate(E):
+            if j != k: adj.setdefault(e.a, []).append(e.b); adj.setdefault(e.b, []).append(e.a)
+        seen = {a}; q = [a]
+        while q:
+            u = q.pop()
+            for v in adj.get(u, ()):
+                if v == b: return False
+                if v not in seen: seen.add(v); q.append(v)
+        return True
+
+    def _two_routes(self, E):
+        """the drones tied to mine by two routes that share no lock: the ones still reached when every lock that is an only tie is taken away."""
+        return set(self._reach([e for k, e in enumerate(E) if not self._only_tie(E, k)])) - {self.me}
+
+    def _mfit(self, E, others, sg):
+        """the fit of merge mode on the locks E with the position sigmas sg (m): weighted least squares over the worlds of the drones in
+        others (yaw deg, x, y, z each; mine fixed). Returns ({drone: X}, each lock's distance from the fit at its peer's position (m), each
+        lock's yaw difference from the fit (deg), converged). Start without any path: (1) all yaws at once (z = cos + i sin of a drone's
+        yaw makes "yaw_b = yaw_a + yaw of the lock" linear: z_b = z_a exp(i yaw), mine = 1); (2) with those yaws all translations at once
+        (linear); then Gauss-Newton steps on both together until the step is below 1e-7 (deg, m): at least two, merge_iters at most."""
+        c = self.c; me = self.me; n = len(others); m_ = len(E); ix = {y: k for k, y in enumerate(others)}; zero = (0.0, 0.0, 0.0)
+        pos = [self._mpos(e.b) or zero for e in E]; sy = c.merge_yaw * sg / c.sigma0
+        A = np.zeros((2 * m_, 2 * n)); b = np.zeros(2 * m_)
+        for k, e in enumerate(E):
+            w = 1.0 / sy[k]; th = math.radians(e.X[0]); ct, st = math.cos(th), math.sin(th); o = 2 * k
+            if e.b != me: i = 2 * ix[e.b]; A[o, i] += w; A[o + 1, i + 1] += w
+            else: b[o] -= w
+            if e.a != me: i = 2 * ix[e.a]; A[o, i] -= w * ct; A[o, i + 1] += w * st; A[o + 1, i] -= w * st; A[o + 1, i + 1] -= w * ct
+            else: b[o] += w * ct; b[o + 1] += w * st
+        if not (np.isfinite(A).all() and np.isfinite(b).all()): raise FloatingPointError('merge fit: input not finite')
+        z = np.linalg.lstsq(A, b, rcond=None)[0]
+        psi = {y: math.degrees(math.atan2(z[2 * ix[y] + 1], z[2 * ix[y]])) for y in others}; psi[me] = 0.0
+        A = np.zeros((m_, n)); B = np.zeros((m_, 3))
+        for k, e in enumerate(E):
+            w = 1.0 / sg[k]; q = x_apply(e.X, pos[k]); qa = x_apply((psi[e.a], 0.0, 0.0, 0.0), q); qb = x_apply((psi[e.b], 0.0, 0.0, 0.0), pos[k])
+            if e.a != me: A[k, ix[e.a]] += w
+            if e.b != me: A[k, ix[e.b]] -= w
+            B[k] = (w * (qb[0] - qa[0]), w * (qb[1] - qa[1]), w * (qb[2] - qa[2]))
+        if not np.isfinite(B).all(): raise FloatingPointError('merge fit: input not finite')
+        tau = np.linalg.lstsq(A, B, rcond=None)[0]
+        x = np.zeros(4 * n)
+        for y in others: x[4 * ix[y]] = psi[y]; x[4 * ix[y] + 1:4 * ix[y] + 4] = tau[ix[y]]
+        def T(k): return (0.0, 0.0, 0.0, 0.0) if k == me else tuple(x[4 * ix[k]:4 * ix[k] + 4])
+        def dR(th, v):   # d(Rz(th) v) / d(th in deg)
+            cc, ss = math.cos(math.radians(th)), math.sin(math.radians(th)); return math.radians(1.0) * np.array([-ss * v[0] - cc * v[1], cc * v[0] - ss * v[1], 0.0])
+        conv = False
+        for it in range(max(int(c.merge_iters), 2)):
+            J = np.zeros((4 * m_, 4 * n)); r = np.zeros(4 * m_)
+            for k, e in enumerate(E):
+                p = pos[k]; Ta = T(e.a); Tb = T(e.b); q = x_apply(e.X, p); qa = x_apply(Ta, q); qb = x_apply(Tb, p); o = 4 * k
+                r[o:o + 3] = (np.array(qa) - np.array(qb)) / sg[k]; r[o + 3] = wrap(Ta[0] + e.X[0] - Tb[0]) / sy[k]
+                if e.a != me:
+                    i = 4 * ix[e.a]; J[o:o + 3, i] = dR(Ta[0], q) / sg[k]; J[o:o + 3, i + 1:i + 4] = np.eye(3) / sg[k]; J[o + 3, i] = 1.0 / sy[k]
+                if e.b != me:
+                    i = 4 * ix[e.b]; J[o:o + 3, i] = -dR(Tb[0], p) / sg[k]; J[o:o + 3, i + 1:i + 4] = -np.eye(3) / sg[k]; J[o + 3, i] = -1.0 / sy[k]
+            if not (np.isfinite(J).all() and np.isfinite(r).all()): raise FloatingPointError('merge fit: not finite')
+            dx = np.linalg.lstsq(J, -r, rcond=None)[0]; x = x + dx
+            if it >= 1 and float(np.max(np.abs(dx))) < 1e-7: conv = True; break
+        if not np.all(np.isfinite(x)): raise FloatingPointError('merge fit: not finite')
+        res = np.array([dist3(x_apply(T(e.a), x_apply(e.X, p)), x_apply(T(e.b), p)) for e, p in zip(E, pos)])
+        resy = np.array([abs(wrap(T(e.a)[0] + e.X[0] - T(e.b)[0])) for e in E])
+        return {y: (wrap(float(x[4 * ix[y]])), float(x[4 * ix[y] + 1]), float(x[4 * ix[y] + 2]), float(x[4 * ix[y] + 3])) for y in others}, res, resy, conv
+
+    def _merged(self, t):
+        """Cfg.merge: {drone: output} for every drone tied to mine through live locks, from all those locks at once (see 'merge' at the
+        top). Redone when a lock is made or gone and every merge_period (a refreshed lock's new value enters at the next of those);
+        otherwise the last result."""
+        c = self.c; lim = c.merge_pmax
+        L = [e for e in self.live_edges(t).values() if all(math.isfinite(v) for v in e.X) and max(abs(v) for v in e.X[1:4]) <= lim and math.isfinite(e.ref) and math.isfinite(e.made)]
+        R = self._reach(L); others = sorted(y for y in R if y != self.me)
+        if not others:
+            self.mkey = None; self.mout = {}; self.mfit = None; self.mleft = (); return self.mout
+        sel = {}
+        for e in L:   # the newest lock of every owner on every drone, among the drones reached
+            if e.a in R and e.b in R and ((e.a, e.b) not in sel or e.made > sel[(e.a, e.b)].made): sel[(e.a, e.b)] = e
+        E0 = list(sel.values()); key = (tuple(sorted(e.eid for e in E0)), int(t / c.merge_period))
+        if key == self.mkey: return self.mout
+        E = list(E0); sg = np.array([max(c.sigma0 + c.merge_age * max(t - e.ref, 0.0), 1e-3) for e in E]); left = []; ok = True; self.cnt['merge_fit'] += 1
+        try:
+            if len(E) <= len(others):   # one route to every drone: the chain of those locks
+                X = self._chain(self._reach(E)); res = np.zeros(len(E)); resy = np.zeros(len(E))
+            else:
+                X, res, resy, conv = self._mfit(E, others, sg)
+                while len(E) > len(others) and len(left) < c.merge_rounds:
+                    q = np.zeros(len(E))
+                    if c.merge_m: q = np.maximum(q, res / c.merge_m)
+                    if c.merge_deg: q = np.maximum(q, resy / c.merge_deg)
+                    k = next((int(j) for j in np.argsort(-q, kind='stable') if q[j] > 1.0 and not self._only_tie(E, int(j))), None)   # the worst lock that is not an only tie
+                    if k is None: break   # (an only tie has no residual in a converged fit; in one that has not converged it is skipped, never cut)
+                    left.append((E[k], float(res[k]), float(resy[k]))); E = E[:k] + E[k + 1:]; sg = np.delete(sg, k)
+                    X, res, resy, conv = self._mfit(E, others, sg)
+                if not conv: raise FloatingPointError('merge fit: not converged')
+        except Exception as ex:   # never seen in the replays, the live runs or the tests' regular cases (they require merge_fail = 0). In flight
+            # a fit that fails must not take the transforms away, nor put a lock back in that the last fit had left out: the last good
+            # fit stands in for merge_keep s (for the drones still reached), then the chain along the freshest locks; nothing is checked
+            ok = False; self.cnt['merge_fail'] += 1; E = sorted(E0, key=lambda e: -e.ref); left = []; X = self._chain(self._reach(E)); res = np.zeros(len(E)); resy = np.zeros(len(E))
+            if self.mgood is not None and 0.0 <= t - self.mgood[0] <= c.merge_keep: X.update({y: o['X'] for y, o in self.mgood[1].items() if y in X})
+            msg = repr(ex)[:200]
+            if msg != self.mfail[0] or t - self.mfail[1] >= 1.0: self.mfail = (msg, t); self.log('graph_merge_fail', err=msg, locks=len(E))
+        cm = c.merge_conf_m if c.merge_conf_m is not None else 0.5 * c.pair_m; cd = c.merge_conf_deg if c.merge_conf_deg is not None else 0.5 * c.pair_deg
+        two = self._two_routes([e for e, r_, y_ in zip(E, res, resy) if r_ <= cm and y_ <= cd]) if ok else set(); R2 = self._reach(E)
+        rms = float(np.sqrt(np.mean(res ** 2))) if len(res) else 0.0
+        own = {e.b for e in E if e.a == self.me}; adopted = {e.a for e in E if e.b == self.me}; out = {}
+        for y in others:
+            out[y] = {'X': X[y], 'hops': R2[y][0], 'kind': 'own' if y in own else ('adopted' if y in adopted else 'chained'), 'checked': y in two, 'sigma': rms,
+                      'edges': [list(e.eid) for e in E if (e.a == self.me and e.b == y) or (e.a == y and e.b == self.me)], 'locks': len(E), 'left_out': len(left)}
+        lo = tuple(sorted(e.eid for e, _, _ in left))
+        if ok and lo != self.mleft:   # logged when the locks left out change, not at every fit (a failed fit says nothing about them)
+            self.mleft = lo; self.cnt['merge_left_out'] += int(bool(lo))
+            self.log('graph_merge', locks=len(E), left_out=[[e.eid[0], e.eid[1], e.b, round(r_, 4), round(y_, 3)] for e, r_, y_ in left], rms_m=round(rms, 4), two_routes=sorted(two))
+        if ok: self.mgood = (t, out)
+        self.mkey = key; self.mout = out; self.mfit = (E, res, resy, left); return out
+
     # ---------------- ranking and jobs
     def ranking(self, t):
         c = self.c; heard = [x for x, h in self.heard.items() if t - h['t'] <= c.hb_live]
@@ -393,8 +579,11 @@ class Graph:
         """once per receiver pass: own edges, loops, jobs, outputs. Returns (heartbeat datagram or None, wants or None, outputs changed)."""
         c = self.c; self.pos = tuple(float(v) for v in pos); self.epoch = int(epoch); self.dirty = False
         for lid in [l for l, t0 in self.dropped.items() if t - t0 > c.drop_list_s]: del self.dropped[lid]
-        self.sync_own(t); self.check_pairs(t); self.check_loops(t)
-        top, cand, score = self.ranking(t); P = self.paths(t); G = set(P) | {self.me}
+        self.sync_own(t); self.check_pairs(t)
+        if not c.merge: self.check_loops(t)
+        top, cand, score = self.ranking(t)
+        if c.merge: M = self._merged(t); G = set(M) | {self.me}   # merge: all live locks at once; no loop test, no path (see the top)
+        else: P = self.paths(t); G = set(P) | {self.me}
         S = [x for x in top if x not in G][:c.n_search]
         if len(S) < c.n_search: S += [x for x in cand if x not in G and x not in S][:c.n_search - len(S)]
         U = [x for x in top if x in G][:c.n_update]
@@ -407,12 +596,15 @@ class Graph:
         w_out = None
         if wants != self.wants: self.wants = wants; w_out = wants
         changed = []
-        out = {}
-        for y, (X, path, cost) in P.items():
-            kind = 'own' if (len(path) == 1 and path[0].a == self.me) else ('adopted' if len(path) == 1 else 'chained')
-            out[y] = {'X': X, 'hops': len(path), 'kind': kind, 'checked': all(e.checked for e in path), 'sigma': float(cost),
-                      'edges': [list(e.eid) for e in path]}
-            key = (kind, len(path), out[y]['checked'], tuple(round(v, 3) for v in X))
+        if c.merge: out = M
+        else:
+            out = {}
+            for y, (X, path, cost) in P.items():
+                kind = 'own' if (len(path) == 1 and path[0].a == self.me) else ('adopted' if len(path) == 1 else 'chained')
+                out[y] = {'X': X, 'hops': len(path), 'kind': kind, 'checked': all(e.checked for e in path), 'sigma': float(cost),
+                          'edges': [list(e.eid) for e in path]}
+        for y, o in out.items():
+            key = (o['kind'], o['hops'], o['checked'], tuple(round(v, 3) for v in o['X']))
             if self.last.get(y) != key: self.last[y] = key; changed.append(y)
         for y in [y for y in self.last if y not in out]: del self.last[y]; changed.append(y)
         self.out = out
@@ -430,4 +622,6 @@ class Graph:
         return {'top': self.top, 'search': self.S, 'update': self.U, 'graph': sorted(self.out), 'edges_live': len(self.live_edges(t)),
                 'own_edges': sorted(self.own), 'signal_dbm': sig or None,
                 'peers': {str(y): {k: (round(v, 4) if isinstance(v, float) else v) for k, v in o.items() if k != 'X'} for y, o in self.out.items()},
-                'counts': dict(self.cnt)}
+                'counts': dict(self.cnt),
+                **({'merge': None if self.mfit is None else {'locks': len(self.mfit[0]), 'left_out': [[e.eid[0], e.eid[1]] for e, _, _ in self.mfit[3]],
+                                                              'worst_m': round(float(self.mfit[1].max()), 4) if len(self.mfit[1]) else 0.0}} if self.c.merge else {})}

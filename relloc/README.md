@@ -403,6 +403,78 @@ explain 8.11), with best-guess settings: the strategy study that was to choose t
     1.58 s after the first packet, 4.2 / 7.2 cm (p50 / p90) both ways, no wrong lock or solve, no withdrawal. Three drones: every drone
     knew both others within 2.2 s of take-off; the triangle checks passed.
 
+### Merge mode (RELLOC_GRAPH_MERGE=1, off by default)
+
+Added 15 Dec 2026 (relloc2 explain 8.47-8.52; review24/graphlock/limits/acc, RESULT.txt parts 11-14). With `RELLOC_GRAPH_MERGE=1` the
+graph gives the transform to every drone from ALL live locks at once instead of along one path. Locks, heartbeats, expiry, ranking,
+jobs, the maintenance and its withdrawal are as above, and the heartbeat is unchanged: drones with and without merge can fly together
+(each derives its own transforms from the same heartbeats). What changes:
+
+- **Fit.** The drones tied to mine through live locks (a plain search, no costs); between them the newest lock of every owner on every
+  drone, both directions of a pair as two locks. A lock's position sigma is 3 cm + `RELLOC_GRAPH_MERGE_AGE_CMS` (1 cm/s) x the time
+  since its last refresh, its yaw sigma 0.3 deg per 3 cm of that: a lock nobody refreshes fades (a twentieth of a fresh lock's weight
+  at 10 s), a fresh one counts fully at once. Weighted least squares over the drones' worlds (yaw, translation; mine fixed): a lock asks
+  that its peer's current position maps to the same point through the owner and through the peer, and that the yaws add up. Started
+  from two linear solves (all yaws on the unit circle, then all translations; no path is used), then Gauss-Newton until the step is
+  below 1e-7 (at most 10 steps). Redone every 0.2 s and at once when a lock is made or gone (a refreshed lock's new value enters at the
+  next 0.2 s). Where the locks give one route only, the transform is the chain of those locks.
+- **Limits.** The lock farthest beyond its limit, `RELLOC_GRAPH_MERGE_CM` (15) from the fit at its peer's position or
+  `RELLOC_GRAPH_MERGE_DEG` (1) in yaw, is left out and the fit redone, one lock at a time (0 = that limit off; at most 16 per fit). Left
+  out is not dropped: the owner goes on maintaining the lock, it stays in the heartbeats and it is tried again at every fit. A lock that
+  is a drone's only tie is never left out. Both limits are needed with a fit: without them a wrong lock is averaged in.
+- **No loop test, no path, no mark in the transforms.** No lock is dropped or ignored because of a triangle; `RELLOC_GRAPH_PATH`,
+  `RELLOC_GRAPH_LOOP_CM` / `_DEG` and `RELLOC_GRAPH_DROP` are unused. The two-way check still sets the heartbeat's mark.
+- **`checked` / `transform_confirmed`**: the drone is tied to mine by two routes that share no lock, made of locks within
+  `RELLOC_GRAPH_MERGE_CONFIRM_CM` / `_DEG` of the fit (empty = half of `RELLOC_CONFIRM_CM` / `_DEG`, i.e. 3.5 cm / 0.5 deg: two locks
+  of a pair are confirmed when they agree as closely as the two-way check asks, 7 cm / 1 deg; a loop of three locks when it closes
+  within about 10 cm / 1.5 deg). A transform that hangs on one lock, on a choice between two disagreeing locks, or on locks that the fit
+  keeps but that do not agree closely is published on `transform`, not on `transform_confirmed`.
+- **Safety.** A position that is not finite or beyond 10 km (a VIO that ran away) counts as its world's origin; a lock with a non-finite
+  or absurd value is not used; a fit that fails or does not converge is replaced by the last good one for 2 s, then by the chain along
+  the freshest locks, with nothing confirmed (`graph_merge_fail`, logged at most once a second; never seen in the replays or live).
+  With the switch off nothing new is read, checked or run.
+- **Outputs and log.** Per drone: `kind` own (my lock of it is in the fit) / adopted (its lock of me is) / chained, `hops` locks away,
+  `sigma` the RMS distance of the kept locks from the fit, `locks` in the fit, `left_out`. Log: `graph_merge` when the set of locks left
+  out changes (owner, lock id, drone, distance, yaw difference, drones with two routes); `output_graph` at a change of route, mark or
+  locks and every `RELLOC_GRAPH_MERGE_LOG_S` (1 s; 0 = every fit). Start record: `graph.merge`; status: `graph.merge`. With
+  `RELLOC_6DOF=1` the primary transform of an own lock stays that lock's 6-DoF estimate.
+- **Cost** (workstation, one core, Python; NOT measured on the Orin): the graph step takes 11 / 21 / 27 ms per second of flight per
+  drone with 6 / 10 / 10 drones holding 2 / 2 / 3 own locks each (merge off: 2.6 / 3.9 / 4.7 ms), 41 ms with one persistent wrong lock
+  (each lock left out costs one more fit), 39 ms with 16 drones; 5 fits per second; the outputs change about twice as often as without
+  merge (each fit moves every transform a little), so `publish_graph` runs about twice as often.
+- **What it was tested on.** Replays of recorded solves through the lock rule, the maintenance and this graph code (relloc2
+  review24/graphlock/limits/acc; six drones from three recordings of session s1, 17-s encounters; all six from the start / arrivals
+  staggered over 8 s; limits and age rate chosen on one seed, numbers below from the other):
+  - accuracy, share of the time a transform is more than 10 cm off, flown code -> merge: healthy drones 2.1 / 1.5 % -> 0.9 / 0.4 %;
+    seconds (of the window after the event) a touched pair is more than 10 cm or 1 deg off or without a transform: a lock 40 cm wrong
+    1.7 / 0.2 -> 0.0 / 0.2 s; a lock turned 3 deg 4.5 / 0.3 -> 0.0 / 0.2 s; a 30-cm jump of the VIO of a drone nobody updates
+    1.1 / 5.9 -> 1.0 / 1.3 s; of a drone everybody updates 1.2 / 1.3 -> 1.2 / 1.2 s; a drone drifting 6 cm/s: its pairs more than
+    10 cm off 34.7 / 30.6 % -> 27.6 / 23.0 %; TUM-VI rooms 1 / 4 / 5: median 2.07 / 2.09 -> 1.91 / 1.84 cm; EuRoC V1: every method
+    10-12 cm (the locks themselves), the limits fitted to our rig cost 0.2-0.4 point there.
+  - `transform_confirmed`: healthy drones, confirmed 92.5 / 94.2 % of the time (flown 52.7 / 93.6 %), of those 0.65 / 0.30 % more
+    than 10 cm off (flown 1.41 / 1.33 %); summed over seven stress cases (wrong locks, jumps, drift), pair-seconds confirmed AND more
+    than 20 cm off 1,299 (flown 4,148). Worse than flown: after a 30-cm jump of a drone nobody updates with all drones from the start
+    (3.1 against 2.6 s per encounter). Under a 6-cm/s drift it confirms less often (57 / 70 % against 68 / 88 % of the time) and far
+    fewer wrong transforms (1.1 / 0.5 against 13.5 / 7.2 s).
+  - this code against the tested prototype on 4.3 million graded transforms: within 0.017 mm, except 58 transforms at 45 instants
+    where a drone's only ties were two disagreeing locks and the two versions dropped a different one (none of them confirmed); the
+    fit without a path equals the fit started from the best path within 0.04 mm on 215,469 fits.
+- **Live** (15 Dec, workstation, four nodes of session s1 on localhost, ROS 2, test-only GPU settings, four runs each way; two live runs
+  of the same code differ in the locks they make, so pairs are compared): no error, no failed fit; more than 10 cm off 15.8 / 15.8 /
+  15.8 / 9.3 % without merge and 9.5 / 6.6 / 0.3 / 9.7 % with it (most runs make one lock 21 cm off); more than 20 cm 0.3 % in every
+  run without, 0 % in every run with; confirmed 87-96 % of the time without, 67-89 % with (four drones give fewer second routes than
+  six). Not measured: the Orin (compute, timing), a flight.
+- **Known weak points.**
+  - Two disagreeing locks as a drone's only ties: no majority. The fit follows the fresher lock: right after a jump of a VIO, wrong
+    when a wrong lock keeps being made anew (a look-alike place); with two equally fresh locks the choice is arbitrary. Never seen on
+    healthy drones in 200 replayed encounters; up to 3 % of the fits under a drift or on EuRoC. Such a transform is NOT confirmed.
+  - After a jump of a VIO the locks made before it stay in the fit until they are refreshed, withdrawn, left out or expire.
+  - The limits (15 cm, 1 deg) fit this rig's locks; a rig with noisier locks needs wider ones.
+- **Tests**: `test/test_graph_merge.py` (67 checks: the chain, the optimum against an independent optimiser, age weights in position and
+  yaw, limits, height, several wrong locks, only ties, loops behind an only tie, confirmation, expiry / withdrawal / VIO restart /
+  duplicate locks, cadence, bad positions and locks, failed fits, a mixed fleet). With the switch off the graph is the same as before
+  byte for byte: 100 random six-drone encounters x 5 settings, 360,000 steps (every heartbeat, subscription, output, counter, log line).
+
 ## Latency (RELLOC_FAST, on by default)
 
 On by default since 2 Dec 2026 (until then it had to be asked for with `RELLOC_FAST=1`). `RELLOC_FAST=0` turns the whole set off: the

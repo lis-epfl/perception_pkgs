@@ -28,6 +28,9 @@ Outputs (prefix RELLOC_TOPIC, default relloc):
   continuous two-way agreement through the heartbeats, within RELLOC_CONFIRM_CM / _DEG, re-checked at least once a second, or by a passed
   triangle) takes the place of confirmed, and
   since 4 Dec 2026 transform_confirmed carries the graph's transform while it is checked (at once and at 5 Hz).
+  Merge mode (RELLOC_GRAPH_MERGE=1, off by default; README "Merge mode"): the graph's transforms come from all live locks at once (age-weighted
+  fit, a lock beyond RELLOC_GRAPH_MERGE_CM / _DEG of it left out); no loop test; checked / transform_confirmed = the drone is tied by two
+  routes that share no lock, made of locks within RELLOC_GRAPH_MERGE_CONFIRM_CM / _DEG of the fit (default half of RELLOC_CONFIRM_CM / _DEG).
   RELLOC_LOG_DIR/relloc_<id>_<time>.jsonl: every own keyframe, received header, solve, lock, withdraw and output change (for grading).
 Settings: environment variables, see config/relloc.env and README.md. `python3 relloc_node.py --check` prints them and exits."""
 import os, sys, json, time, threading, collections, signal, math, random
@@ -84,6 +87,9 @@ def config():
          'c_warm': int(E('RELLOC_C_WARM', '0')), 'event': E('RELLOC_EVENT_SHARE', '0') == '1', 'pose_late': E('RELLOC_POSE_LATE', '0') == '1', 'tx_dump': E('RELLOC_TX_DUMP', ''), 'rx_dump': E('RELLOC_RX_DUMP', ''), 'ray_lut': E('RELLOC_RAY_LUT', '0') == '1', 'fast_side': E('RELLOC_FAST_SIDE', '0') == '1', 'fast_side_check': E('RELLOC_FAST_SIDE_CHECK', '0') == '1', 'own_early': E('RELLOC_OWN_EARLY', '0') == '1', 'event_loop': E('RELLOC_EVENT_LOOP', '0') == '1', 'intake': E('RELLOC_INTAKE', '0') == '1', 'imu_raw': E('RELLOC_IMU_RAW', '0') == '1', 'clock_file': E('RELLOC_CLOCK_FILE', ''), 'ray_lut_check': E('RELLOC_RAY_LUT_CHECK', '0') == '1', 'prep': E('RELLOC_PREP', '0') == '1',
          'graph': E('RELLOC_GRAPH', '1') == '1', 'g_rank': E('RELLOC_GRAPH_RANK', 'auto').strip().lower(), 'g_path': E('RELLOC_GRAPH_PATH', 'sum_chk').strip().lower(),
          'g_drop': E('RELLOC_GRAPH_DROP', 'q').strip().lower(),   # the edge a failed loop drops: q = yaw sigma / sqrt(inliers), checked counts half; sigma = the rule up to 23dc835
+         # merge mode (15 Dec 2026; relloc2 explain 8.47-8.52; README "Merge mode"): OFF by default. 1 = the graph's transforms from ALL live locks at once
+         # (age-weighted least squares), a lock farther than _CM / _DEG from the fit left out (0 = that limit off), no loop test, checked = two routes
+         'g_merge': E('RELLOC_GRAPH_MERGE', '0') == '1',   # its other settings are read below, only when it is on (with it off nothing new is read or checked)
          # accuracy (review24/graphlock/limits, 3 Dec 2026): pair-mode confirmation limit and mode, the fused confirmed output, the maintenance
          # blending weight and withdrawal limit (the rule up to dc17349: RELLOC_CONFIRM_CM 20, _DEG 2, _MODE once, _FUSE 0, RELLOC_MAINT_WEIGHT 0.7, RELLOC_WITHDRAW_CM 20, _DEG 2)
          'conf_cm': float(E('RELLOC_CONFIRM_CM', '7')), 'conf_deg': float(E('RELLOC_CONFIRM_DEG', '1')),
@@ -114,6 +120,14 @@ def config():
         if not (0 < c['g_loop_cm'] <= 200 and 0 < c['g_loop_deg'] <= 30 and c['g_hyst_db'] >= 0 and c['g_ttl'] > 0 and 1 <= c['hb_hz'] <= 50):
             raise SystemExit('RELLOC_GRAPH_LOOP_CM / _LOOP_DEG / _HYST_DB / _TTL_S / RELLOC_HB_HZ out of range')
         if c['g_top'] < 1 or c['g_search'] < 0 or c['g_update'] < 0: raise SystemExit('RELLOC_GRAPH_TOP >= 1, RELLOC_GRAPH_SEARCH / _UPDATE >= 0')
+        if c['g_merge']:   # _LOG_S: output_graph log lines per peer at least this far apart (0 = every fit)
+            try: c.update(g_merge_cm=float(E('RELLOC_GRAPH_MERGE_CM', '15')), g_merge_deg=float(E('RELLOC_GRAPH_MERGE_DEG', '1')), g_merge_age=float(E('RELLOC_GRAPH_MERGE_AGE_CMS', '1')),
+                          g_merge_log=float(E('RELLOC_GRAPH_MERGE_LOG_S', '1')),   # _CONFIRM_CM / _DEG: empty = half of RELLOC_CONFIRM_CM / _DEG
+                          g_merge_ccm=float(E('RELLOC_GRAPH_MERGE_CONFIRM_CM', '') or c['conf_cm'] / 2), g_merge_cdeg=float(E('RELLOC_GRAPH_MERGE_CONFIRM_DEG', '') or c['conf_deg'] / 2))
+            except ValueError: raise SystemExit('RELLOC_GRAPH_MERGE_CM / _DEG / _AGE_CMS / _LOG_S / _CONFIRM_CM / _CONFIRM_DEG: numbers')
+            if not (0 <= c['g_merge_cm'] <= 200 and 0 <= c['g_merge_deg'] <= 30 and 0 <= c['g_merge_age'] <= 20 and 0 <= c['g_merge_log'] <= 60 and 0 < c['g_merge_ccm'] <= 200 and 0 < c['g_merge_cdeg'] <= 30):
+                raise SystemExit('RELLOC_GRAPH_MERGE_CM 0-200 (0 = no distance limit), RELLOC_GRAPH_MERGE_DEG 0-30 (0 = no yaw limit), RELLOC_GRAPH_MERGE_AGE_CMS 0-20, RELLOC_GRAPH_MERGE_LOG_S 0-60, '
+                                 'RELLOC_GRAPH_MERGE_CONFIRM_CM 0-200 (> 0), RELLOC_GRAPH_MERGE_CONFIRM_DEG 0-30 (> 0)')
     if c['conf_mode'] not in ('continuous', 'once'): raise SystemExit(f"RELLOC_CONFIRM_MODE {c['conf_mode']!r}: continuous or once")
     if not (0 < c['conf_cm'] <= 100 and 0 < c['conf_deg'] <= 30 and 0 < c['maint_w'] <= 1 and 0 < c['wd_cm'] <= 200 and 0 < c['wd_deg'] <= 30):
         raise SystemExit('RELLOC_CONFIRM_CM / _DEG, RELLOC_MAINT_WEIGHT, RELLOC_WITHDRAW_CM / _DEG out of range')
@@ -263,6 +277,8 @@ def main():
         summary['graph'] = {'rank': C['g_rank'], 'path': C['g_path'], 'drop': C['g_drop'], 'loop_cm': C['g_loop_cm'], 'loop_deg': C['g_loop_deg'], 'hyst_db': C['g_hyst_db'],
                             'thr_dbm': C['g_thr_dbm'], 'ttl_s': C['g_ttl'], 'top': C['g_top'], 'search': C['g_search'], 'update': C['g_update'], 'hb_hz': C['hb_hz'],
                             'radio_if': C['radio_if'] or 'auto (the ad-hoc interface, if any)'}
+        if C['g_merge']:   # merge mode (the record is as before without it)
+            summary['graph']['merge'] = {'cm': C['g_merge_cm'], 'deg': C['g_merge_deg'], 'age_cm_s': C['g_merge_age'], 'confirm_cm': C['g_merge_ccm'], 'confirm_deg': C['g_merge_cdeg'], 'log_s': C['g_merge_log']}
     if C['local_lo']: os.environ['ROS_LOCALHOST_ONLY'] = '1'   # the node's own context stays on the drone; the radio context is made with 0
     rclpy.init(args=[a for a in sys.argv if a != '--check'])
     ros = rclpy.create_node(C['name'] or f'relloc_{C["id"]}', parameter_overrides=[Parameter('use_sim_time', Parameter.Type.BOOL, C['sim_time'] and not C['clock_file'])])
@@ -591,11 +607,11 @@ def main():
         log('output', peer=pid, status=s['status'], confirmed=s['confirmed'], source=s['source'], e4=s['e4'], e6=s['e6'], adopted=s['adopted'], degraded=s['degraded'], conf4=s['conf4'],
             tilt6_deg=None if s['e6'] is None else SIX.tilt_deg(s['e6']), n_lock=s['n_lock'], n_withdraw=s['n_withdraw'], n_shadow_withdraw=s['n_shadow_withdraw'])
         return s
-    HDR = {}
+    HDR = {}; GLOG = {}   # GLOG: merge mode, per peer the last output logged (its route and marks, its time)
     def publish_graph(y, t):
         """graph mode: the transform of drone y's VIO world into this one, along the graph's path (own lock, adopted or chained)."""
         o = GR.out.get(y); P = pub_for(y)
-        if o is None: log('output_graph', peer=y, route=None); return
+        if o is None: GLOG.pop(y, None); log('output_graph', peer=y, route=None); return
         X = o['X']; R4 = Rz(X[0]); t4 = np.array(X[1:4]); prim = (R4, t4)
         P['transform_4dof'].publish(tf_msg(y, R4, t4, t))
         s = nd.state(y) if (o['kind'] == 'own' and y in nd.peers) else None
@@ -604,6 +620,10 @@ def main():
             if C['six']: prim = (s['e6'][:9].reshape(3, 3), s['e6'][9:12])
         P['transform'].publish(tf_msg(y, *prim, t))
         if o['checked']: P['transform_confirmed'].publish(tf_msg(y, R4, t4, t))   # since 4 Dec 2026: every edge on the path checked (then also at 5 Hz, graph_step)
+        if C['g_merge']:   # merge mode: the transform moves a little at every fit (5 per second and at every lock made or gone); logged at a change of route, mark or locks, and every RELLOC_GRAPH_MERGE_LOG_S
+            k = (o['kind'], o['hops'], o['checked'], o.get('locks'), o.get('left_out')); m = GLOG.get(y)
+            if m is not None and m[0] == k and t - m[1] < C['g_merge_log']: return
+            GLOG[y] = (k, t); log('output_graph', peer=y, route=o['kind'], hops=o['hops'], checked=o['checked'], sigma=o['sigma'], X=list(X), edges=o['edges'], locks=o.get('locks'), left_out=o.get('left_out')); return
         log('output_graph', peer=y, route=o['kind'], hops=o['hops'], checked=o['checked'], sigma=o['sigma'], X=list(X), edges=o['edges'])
     def publish_position(pid, h, t_now=None):
         if GR is not None: return   # graph mode: positions from the heartbeats (10 Hz), on_hb()
@@ -739,9 +759,15 @@ def main():
         GR = GRM.Graph(C['id'], nd, GRM.Cfg(rank='rssi' if rssi is not None else 'id', path=C['g_path'], loop_m=C['g_loop_cm'] / 100.0, loop_deg=C['g_loop_deg'],
                                             hyst_db=C['g_hyst_db'], thr_dbm=C['g_thr_dbm'], ttl=C['g_ttl'], top=C['g_top'], n_search=C['g_search'],
                                             n_update=C['g_update'], hb_hz=C['hb_hz'], event=C['event'], drop=C['g_drop'],
-                                            pair_m=C['conf_cm'] / 100.0, pair_deg=C['conf_deg']), log, SESSION, rssi)   # two-way check = the pair-mode confirmation limit
+                                            pair_m=C['conf_cm'] / 100.0, pair_deg=C['conf_deg'],   # two-way check = the pair-mode confirmation limit
+                                            **({'merge': True, 'merge_m': (C['g_merge_cm'] / 100.0) or None, 'merge_deg': C['g_merge_deg'] or None,
+                                                'merge_age': C['g_merge_age'] / 100.0, 'merge_conf_m': C['g_merge_ccm'] / 100.0, 'merge_conf_deg': C['g_merge_cdeg']} if C['g_merge'] else {})), log, SESSION, rssi)
         log('graph', rank='rssi (' + rssi.ifname + ')' if rssi is not None else 'drone number', mac=rssi.mac.hex() if rssi is not None else None)
         print(f"[relloc] graph mode: drones ranked by {'signal on ' + rssi.ifname if rssi is not None else 'drone number'}, path {C['g_path']}, loop {C['g_loop_cm']:g} cm / {C['g_loop_deg']:g} deg (a failed loop drops by {C['g_drop']}), heartbeat {C['hb_hz']:g} Hz (version {GRM.VER})", flush=True)
+        if C['g_merge']:
+            print(f"[relloc] graph MERGE mode: transforms from all live locks at once (age {C['g_merge_age']:g} cm/s), a lock beyond {C['g_merge_cm']:g} cm / {C['g_merge_deg']:g} deg of the fit left out "
+                  f"(0 = off); no loop test, path and loop settings unused; transform_confirmed = two routes that share no lock, of locks within {C['g_merge_ccm']:g} cm / {C['g_merge_cdeg']:g} deg of the fit"
+                  + (' [RELLOC_6DOF=1: the primary transform of an own lock stays that lock\'s 6-DoF estimate, not the merged one]' if C['six'] else ''), flush=True)
     def on_hb(g, t):
         h = GR.on_heartbeat(g, t)
         if h is None: return
@@ -878,7 +904,7 @@ def main():
         if True:
             t = now(); busy = False
             if t < T.get('_t', t) - 1.0:   # the clock stepped back (RELLOC_CLOCK_FILE read on a board whose clock is ahead of the recording): timers start over
-                T.update(est=0.0, cal=-1e9, stat=0.0, graph=-1e9); log('clock_step_back', by=T['_t'] - t)
+                T.update(est=0.0, cal=-1e9, stat=0.0, graph=-1e9); log('clock_step_back', by=T['_t'] - t); GLOG.clear()
                 if GR is not None: GR.t_hb = -1e18
             T['_t'] = t
             if LAT: nd.lat_min = max(0.02, min(list(LAT)))   # node15's clock offset assumes this minimum packet latency: the own sender's
