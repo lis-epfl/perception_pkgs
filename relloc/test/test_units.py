@@ -9,7 +9,8 @@
   engine  RELLOC_XFEAT_ENGINE: auto takes the DLA pair paths.ENGINE_DLA2, else the DLA engine paths.ENGINE_DLA, else the GPU engine paths.ENGINE, if it exists and the rig is 4 x 1280 x 800, else PyTorch; torch;
           a path must exist; auto falls back to the engines built before 1 Dec 2026 (with TensorRT's normalisation); paths.has_trt_norm
   proc    RELLOC_XFEAT_PROC: the default runs the image stage in its helper process with any DLA engine (relloc_node.xf_own_process)
-  norm    XFeatDLA.normalise = InstanceNorm in double precision rounded to half precision"""
+  norm    XFeatDLA.normalise = InstanceNorm in double precision rounded to half precision
+  solver  RANSAC samples and minimum inlier count per lock rule (core/orin_dump.py): SOLO 150 / 8, round 15 and C1 150 / 30; the environment overrides"""
 import os, sys, numpy as np
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from live import paths, six, lens, calib as CAL
@@ -147,6 +148,18 @@ ON = [True] + [v for _, v in RN.FAST_SET]; keys = [k for k, _ in RN.FAST_SET]
 one = fast_env(RELLOC_INTAKE='0', RELLOC_C_WARM='3'); want = list(ON); want[1 + keys.index('RELLOC_INTAKE')] = '0'; want[1 + keys.index('RELLOC_C_WARM')] = '3'
 rf = [fast_env() == ON, fast_env(RELLOC_FAST='') == ON, fast_env(RELLOC_FAST='1') == ON, fast_env(RELLOC_FAST='0') == [False] + [None] * len(keys), one == want]
 check('RELLOC_FAST: on when unset, empty or 1 (every setting of the set); 0 = none of them; a single setting can still be given', all(rf), rf)
+
+# core/orin_dump.py: samples and minimum inlier count per lock rule (2026-12-23). Importing the module needs a GPU, so only its settings lines are run
+import ast, types
+def solver_env(**env):
+    ns = {'os': types.SimpleNamespace(environ=env)}
+    for n in ast.parse(open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'core', 'orin_dump.py')).read()).body:
+        if isinstance(n, ast.Assign) and getattr(n.targets[0], 'id', None) in ('E', 'C1', 'SOLO', 'ITERS', 'MININL'):
+            exec(compile(ast.Module([n], []), 'orin_dump.py', 'exec'), ns)
+    return ns['ITERS'], ns['MININL']
+rs = [solver_env(), solver_env(RELLOC_SOLO='0'), solver_env(RELLOC_C1='1'), solver_env(ITERS='38', MININL='30')]
+check('solver: 150 samples per direction with every rule; 8 inliers with the SOLO rule (the default), 30 with the round-15 and C1 rules, or from the environment',
+      rs == [(150, 8), (150, 30), (150, 30), (38, 30)], rs)
 
 # the intake thread's pass: a handler that raises on every message of one input costs those messages only
 class _H:

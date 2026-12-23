@@ -6,8 +6,10 @@ the prefilter counts, and the MEASURED device compute time. replay.py rebuilds t
 from this table, so rules can be compared without re-solving.
 Rig-agnostic camera-pair selection: PAIRSEL=top (CAMPAIRS best pairs with >= MIN_MNN mutual NN, rounds 10-13) | rel (pairs with
 >= max(MIN_MNN, REL x best count), at most CAMPAIRS). Works for any camera count on either side (NA x NB pairs).
-Env (round 15: the deployed values are the defaults): DATA_DIR, TAGX, TOPK(500), ITERS(150), WIN(0.25), OFFSTEP(4), HMAX(5), MINCONF(0.1),
-THR_PX(the rig's rig15 thr_px, pixels at the pair's mean focal; THR in deg if THR_PX=0), MININL(30 = the lowest rule15 floor), WQ(0.3), CAMPAIRS(6), MIN_MNN(15),
+Env (round 15: the deployed values are the defaults): DATA_DIR, TAGX, TOPK(500), ITERS(150: RANSAC samples per direction, plus half as many from matches with 3-D on both
+sides, i.e. 375 in all), WIN(0.25), OFFSTEP(4), HMAX(5), MINCONF(0.1),
+THR_PX(the rig's rig15 thr_px, pixels at the pair's mean focal; THR in deg if THR_PX=0), MININL(8 = what the fits need, with the SOLO
+rule, else 30 = the lowest rule15 floor), WQ(0.3), CAMPAIRS(6), MIN_MNN(15),
 PAIRSEL(rel), REL(0.5), LG_LAYERS(5), REFINE6(1), LO6(1), MATCHER(graph|trt), REFINE_Q(0 = deployed since round 15; 1: the 4-iteration weighted refine),
 DIRSEL(B: correspondences with 3-D on both sides are refined through the sender's depth | A: through the receiver's | auto: A when the
   sender keyframe's 3-D share < DIRSEL_R(0.5) x the receiver's | health: A when the sender's header health < H_REL(0.7) x the receiver's own
@@ -23,8 +25,10 @@ from scipy.spatial.transform import Rotation as Rot
 E = os.environ.get; PAIR = None   # round 15: importable (node15.py); the grid dump runs in main()
 C1 = E('RELLOC_C1', '0') == '1'   # 2026-12-10: the C1 lock rule's extras per solve (core/c1.py): amb_8_03, cf_med, the pool input st['c1'], st['thr']; off = unchanged
 SOLO = E('RELLOC_SOLO', '1') == '1' and not C1   # 2026-12-10: the default lock rule (core/c1.py SoloLock) needs amb_8_03, the SOLO line's margin; RELLOC_SOLO=0 = as before
+# 2026-12-23: the SOLO rule needs no minimum of 30 inliers: its sigma and margin refuse such poses (README "The SOLO lock rule"; relloc2 explain 8.60-8.62). The
+# round-15 and C1 rules keep the 30 they were evaluated with; MININL=30 restores it for SOLO too. ITERS stays 150 (375 samples): fewer miss the rival pose more often.
 os.environ.setdefault('LG_LAYERS', '5'); ITERS = int(E('ITERS', '150')); WIN = float(E('WIN', '0.25')); OFFSTEP = int(E('OFFSTEP', '4')); HMAX = float(E('HMAX', '5'))
-MINCONF = float(E('MINCONF', '0.1')); THR = float(E('THR', '0.6')); MININL = int(E('MININL', '30')); WQ = float(E('WQ', '0.3'))   # round 16: MININL 30 as every round-15 dump (min over rule15.RULES15 floors)
+MINCONF = float(E('MINCONF', '0.1')); THR = float(E('THR', '0.6')); MININL = int(E('MININL', '8' if SOLO else '30')); WQ = float(E('WQ', '0.3'))   # round 16: MININL 30 as every round-15 dump (min over rule15.RULES15 floors)
 CAMPAIRS = int(E('CAMPAIRS', '6')); MIN_MNN = int(E('MIN_MNN', '15')); PAIRSEL = E('PAIRSEL', 'rel'); REL = float(E('REL', '0.5')); TAGX = E('TAGX', '')
 MNN_THR = float(E('MNN_THR', '0.82')); MATCHER = E('MATCHER', 'graph')
 dev = 'cuda'

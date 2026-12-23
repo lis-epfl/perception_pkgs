@@ -654,6 +654,22 @@ Replays at 4 Hz on the same served solves (correct / wrong locks > 20 cm): our d
 median lock time 0.37 s for both, p90 0.74 against 0.61 s; TUM-VI 4,681 / 5 against 4,595 / 10; EuRoC Machine Hall 5.0 against 11.5 %
 wrong, Vicon room 2 0.74 against 5.6 %. `RELLOC_SOLO=0` restores the round-15 rule; `RELLOC_C1=1` overrides both.
 
+Since 23 Dec 2026 this rule has no minimum of 30 inliers any more: `MININL` 8 in `core/orin_dump.py` (8 is what the fits need). The sigma
+and the margin already refuse nearly every pose with fewer inliers. Replays of all recordings (encounters x 3 seeds, first accepted
+estimate, wrong = more than 20 cm off; relloc2 explain 8.60-8.62):
+
+| | no minimum | before (30) |
+|---|---|---|
+| our drones, 3,264 runs: located / wrong / median error | 99.6 % / 0 of 3,250 / 2.5 cm | 99.6 % / 0 of 3,250 / 2.5 cm |
+| TUM-VI, EuRoC, UZH-FPV, 9,264 runs with a common view: located / wrong | 47.8 % / 35 of 4,225 | 47.7 % / 35 of 4,223 |
+| the same: more than 1 m off | 8 | 8 |
+| recordings of different places, 2,070 runs: accepted | 0 | 0 |
+
+A solve still draws 375 RANSAC samples (`ITERS` 150: 150 from each direction and 75 from matches with 3-D on both sides). With fewer, the
+rival pose is missed more often, so the margin comes out larger and the rule accepts more: 25 / 95 / 375 samples leave 90 / 43 / 35 wrong
+estimates on the public datasets, and 95 would save only 2 ms per solve on the Orin (24.0 against 25.9 ms). `MININL=30` in the node's environment restores the
+minimum. The round-15 rule (`RELLOC_SOLO=0`) and C1 keep the 30 they were evaluated with.
+
 ## The C1 lock rule (RELLOC_C1, off by default)
 
 `RELLOC_C1=1` replaces the round-15 lock rule (`rule15.PeerLock`, as flown) by the rule chosen on 9-10 Dec 2026 (relloc2
@@ -761,6 +777,25 @@ What the live code does differently from relloc2's evaluated replay:
 - Rig: drones of the fleet only (four cameras, 1280 x 800, KB4). Peers of another rig are ignored.
 
 ## Tested
+
+**2026-12-23 (no minimum of 30 inliers; `core/orin_dump.py`)**, on the Orin NX (GPU at 612 MHz, inside MPS, no VIO), logs relloc2
+`review24/paper/data/live_v5`:
+
+- `test_units`, `test_c1`, `test_nearest`, `test_confirm`, `test_latency`, `test_graph`, `test_graph_merge`, `test_dump`, `test_xfeat_proc`: all
+  pass, on the workstation and on the Orin.
+- The pose computation alone (`live/pipe.py` `solve_c`, 120 synthetic jobs of 720-1,680 matches, one core): 25.4 ms (median) with and without
+  the minimum; 6.1 ms for pairs without a common view, both ways.
+- The same recordings through live nodes as on 15 and 16 Dec with ba516df (30 inliers), graded against motion capture:
+
+| | this version | ba516df |
+|---|---|---|
+| share of the time with a transform, five runs | 97.4-98.3 % | 97.1-98.3 % |
+| error of the transform in use, median / 90th percentile | 3.9 / 6.9 cm | 3.8 / 6.7 cm |
+| the same: more than 10 cm / more than 20 cm off, share of the time | 1.2 / 0.02 % | 1.2 / 0.05 % |
+| pose computation, three nodes on two cores each, median / 90th percentile | 37-39 / 88-94 ms | 37-38 / 82-89 ms |
+| pose computation, two nodes, s3, median / 90th percentile | 29-31 / 48-63 ms | 28-30 / 54-76 ms |
+
+  Updates after the first lock need at least 176 inliers, so the minimum never touched them.
 
 **2026-11-30 (this version: MPS, DLA backbone, pipelined receiver, nearest first, 4 Hz)**, on the Orin NX (JetPack 6.2.1 / L4T R36.4.4,
 TensorRT 10.3, torch 2.8.0, GPU at 612 MHz), relloc2 `review24/orinfinal` (logs raw/of1-of3):
