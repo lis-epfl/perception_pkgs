@@ -8,7 +8,7 @@ thread, README "Latency"):
              Every keyframe from the first VIO pose is processed (the first keyframes sent have triangulation partners from the ground
              and the start of the climb); packets leave, and own keyframes enter the receiver, from the take-off latch (VIO 0.5 m above
              its first pose) on.
-             Parallax floor 8 deg until the latch + 8 s, then 6 deg (relloc2 review24 rule PT8F6G8, live/sender.py)
+             A point gets a distance only at a parallax of at least 6 deg (RELLOC_PARMIN_DEG, live/sender.py)
   receiver   the other drones' datagrams -> node15 (decode, pairing with own keyframes, solve on the GPU, lock rule, maintenance, pair
              protocol) -> per peer the transform of the peer's VIO world into the own VIO world, 4-DoF and 6-DoF
   transport  datagram intake: ROS 2 (RELLOC_TRANSPORT=ros2, one best-effort message per datagram on /relloc/dg/d<id>) or UDP
@@ -75,8 +75,7 @@ def config():
          'dz': float(E('RELLOC_TAKEOFF_DZ', '0.5')), 'log_dir': os.path.expanduser(E('RELLOC_LOG_DIR', '~/relloc_logs')), 'td': E('RELLOC_TD_S', ''),
          'peers': E('RELLOC_PEERS', ''), 'max_queue_s': float(E('RELLOC_MAX_QUEUE_S', '1.0')), 'topic': E('RELLOC_TOPIC', 'relloc').strip('/'),
          'sim_time': E('RELLOC_SIM_TIME', '0') == '1', 'prio': E('RELLOC_SENDER_PRIO', '1') == '1', 'name': E('RELLOC_NODE_NAME', ''),
-         'engine': E('RELLOC_XFEAT_ENGINE', 'auto'), 'parmin': float(E('RELLOC_PARMIN_DEG', '6')), 'parmin_early': float(E('RELLOC_PARMIN_EARLY_DEG', '8')),
-         'early_s': float(E('RELLOC_PARMIN_EARLY_S', '8')), 'mem_gate': float(E('RELLOC_MEM_GATE_DEG', '8')),
+         'engine': E('RELLOC_XFEAT_ENGINE', 'auto'), 'parmin': float(E('RELLOC_PARMIN_DEG', '6')),
          'c1': E('RELLOC_C1', '0') == '1',   # 2026-12-10: the C1 lock rule (core/c1.py; explain 7.38 D8 / D10): OFF by default
          'solo': E('RELLOC_SOLO', '1') == '1' and E('RELLOC_C1', '0') != '1',   # 2026-12-10: the SOLO rule (core/c1.py SoloLock; explain 7.38 D18), the default when C1 is off; 0 = the round-15 rule of rule15.py, as flown before
          'mem_shared': E('RELLOC_MEM_SHARED', '1') == '1',   # one depth memory for the rig (live/sender.py depth_memory_shared): ON by default since 8 Dec 2026; 0 = one per camera, as before
@@ -109,9 +108,8 @@ def config():
     c['ros_domain'] = int(c['ros_domain']) if c['ros_domain'] else None
     if not c['ros_depth'].isdigit() or int(c['ros_depth']) < 1: raise SystemExit(f"RELLOC_ROS_DEPTH {c['ros_depth']!r}: history depth per topic, >= 1")
     c['ros_depth'] = int(c['ros_depth'])
-    for k, v in (('parmin', 'RELLOC_PARMIN_DEG'), ('parmin_early', 'RELLOC_PARMIN_EARLY_DEG'), ('mem_gate', 'RELLOC_MEM_GATE_DEG')):
-        if not 0 <= c[k] < 90: raise SystemExit(f'{v} {c[k]}: a parallax angle in deg, 0-90')
-    if c['early_s'] < 0 or c['hold'] < 0: raise SystemExit('RELLOC_PARMIN_EARLY_S and RELLOC_TAKEOFF_HOLD_S: seconds, >= 0')
+    if not 0 <= c['parmin'] < 90: raise SystemExit(f"RELLOC_PARMIN_DEG {c['parmin']}: a parallax angle in deg, 0-90")
+    if c['hold'] < 0: raise SystemExit('RELLOC_TAKEOFF_HOLD_S: seconds, >= 0')
     if not c['flight_dir']: raise SystemExit('RELLOC_FLIGHT_DIR: the flight folder of this drone (deploy_vio.py output) is required')
     if not 0.5 <= c['kf_hz'] <= 10: raise SystemExit(f"RELLOC_KF_HZ {c['kf_hz']}: keyframes per second, 0.5-10")
     if c['graph']:
@@ -221,8 +219,8 @@ def main():
                'camera_topics': cams, 'camera_msg_type': cam_type, 'vio_pose': f"{C['pose']} ({C['pose_type']})", 'imu': f"{C['imu']} ({C['imu_type']})" if C['imu'] else 'none: attitude interpolated between VIO poses',
                'transport': C['transport'], **link,
                'peers': sorted(peers_ok) if peers_ok else 'any', 'primary_output': '6dof' if C['six'] else '4dof', 'takeoff_hold_s': C['hold'],
-               'takeoff_dz_m': C['dz'], 'parallax_floor_deg': {'until_takeoff_plus_s': C['early_s'], 'early': C['parmin_early'], 'after': C['parmin']},
-               'memory': {'store_gate_deg': C['mem_gate'], 'keeps_fresh_depths': True, 'shared': C['mem_shared']}, 'log_dir': C['log_dir'], 'max_queue_s': C['max_queue_s'],
+               'takeoff_dz_m': C['dz'], 'parallax_floor_deg': C['parmin'],
+               'memory': {'keeps_fresh_depths': True, 'shared': C['mem_shared']}, 'log_dir': C['log_dir'], 'max_queue_s': C['max_queue_s'],
                **({'lock_rule': 'C1 (core/c1.py: one-rule family + depth-aware pool + repeated bit; explain 7.38 D8)'} if C['c1'] else {}),
                **({'lock_rule': 'solo (core/c1.py SoloLock: one solve with st6 <= 2.5 mm + 1 mm x z; explain 7.38 D18)'} if C['solo'] else {}),
                **({'lock_rule': 'round 15 (rule15.PeerLock)'} if not (C['c1'] or C['solo']) else {}),
@@ -355,7 +353,7 @@ def main():
         m = deserialize_message(raw, Image)
         if m.encoding not in ('mono8', '8UC1'): raise ValueError(f'image encoding {m.encoding}: mono8 expected')
         return np.frombuffer(m.data, np.uint8).reshape(m.height, m.step)[:, :m.width].copy()
-    S = SND.LiveSender(cal.ncam, cal.W, cal.H, C['id'], parmin=C['parmin'], parmin_early=C['parmin_early'], mem_gate=C['mem_gate'], pad=C['tri_pad'], mem_shared=C['mem_shared'], c1=C['c1']); S.CAPTURE_MODE = os.environ['CAPTURE_MODE']
+    S = SND.LiveSender(cal.ncam, cal.W, cal.H, C['id'], parmin=C['parmin'], pad=C['tri_pad'], mem_shared=C['mem_shared'], c1=C['c1']); S.CAPTURE_MODE = os.environ['CAPTURE_MODE']
     S.TWIN = C['fast_side']
     P_ = np.load(paths.PCA); codec = PC.Codec(P_['mu'], P_['basis'], cal.W, cal.H)
     codec._mut = torch.from_numpy(codec.mu).to(dev); codec._Bt = torch.from_numpy(codec.B).to(dev)   # before any thread builds a side (they were made at first use)
@@ -641,7 +639,7 @@ def main():
     # ---- sender thread
     hs = torch.cuda.Stream(priority=torch.cuda.Stream.priority_range()[1]) if C['prio'] else torch.cuda.current_stream()   # the highest stream priority
     hsE = (torch.cuda.Stream(priority=torch.cuda.Stream.priority_range()[1]) if C['prio'] else torch.cuda.Stream()) if C['own_early'] else hs   # RELLOC_OWN_EARLY without a prep thread
-    OQ = collections.deque(); air = {'epoch': None, 't_off': None, 'floor': None}; kidx = [0]; tim = collections.deque(maxlen=200); LAT = collections.deque(maxlen=50)
+    OQ = collections.deque(); air = {'epoch': None, 't_off': None}; kidx = [0]; tim = collections.deque(maxlen=200); LAT = collections.deque(maxlen=50)
     # the dumps (live/dump.py): RELLOC_TX_DUMP every sent keyframe's datagrams with their send time, RELLOC_RX_DUMP every datagram
     # received with its arrival time and topic. Each is written by a thread of its own: the sender and the receiver never wait for the
     # disk, and a dump that cannot be created or written costs the dump, never relloc.
@@ -673,9 +671,9 @@ def main():
                 # the take-off latch, once: VIO height above its first pose, or above the VIO origin (its initialisation pose); a VIO restart
                 # later keeps it. Keyframes before it are processed (triangulation partners of the climb) but not sent.
                 if air['t_off'] is None and (dz > C['dz'] or pwb[2] > C['dz']):
-                    air['t_off'] = t_img; S.set_floor_switch(tq + C['early_s'])
-                    log('takeoff', epoch=ep, dz=dz, z=float(pwb[2]), t_kf=tq, send_from_t_img=t_img + C['hold'], floor_switch_t_kf=tq + C['early_s'])
-                    print(f"[relloc] take-off latch: VIO {dz:.2f} m above its first pose; sending from +{C['hold']:g} s; floor {C['parmin_early']:g} -> {C['parmin']:g} deg at +{C['early_s']:g} s", flush=True)
+                    air['t_off'] = t_img
+                    log('takeoff', epoch=ep, dz=dz, z=float(pwb[2]), t_kf=tq, send_from_t_img=t_img + C['hold'])
+                    print(f"[relloc] take-off latch: VIO {dz:.2f} m above its first pose; sending from +{C['hold']:g} s", flush=True)
                 return Rwb, pwb, ep, age, dz, (air['t_off'] is not None and t_img >= air['t_off'] + C['hold'])   # every keyframe is processed, sent or not
             tpl = 0.0; late = C['pose_late'] and vb.latest() is not None and tq - vb.latest() < 0.5   # images first only while the VIO publishes
             if not late:
@@ -718,8 +716,6 @@ def main():
             prof = {'pose': round(1e3 * ((tp - t0) + tpl), 1), 'dec': round(1e3 * (t1 - tp), 1), 'up': round(1e3 * (ta - t1), 1), 'xf': round(1e3 * (tb - ta), 1),
                     'kp': round(1e3 * (tc - tb), 1), 'unproj': round(1e3 * tu, 1), 'kf': round(1e3 * (te - td_), 1), 'sync': round(1e3 * (t2 - te), 1),
                     'cpu': round(1e3 * (time.thread_time() - c1), 1), 'kfp': info.get('prof')}
-            if info['floor_deg'] != air['floor']:
-                log('floor', k=k, t_kf=tq, deg=info['floor_deg'], prev=air['floor']); print(f"[relloc] parallax floor {info['floor_deg']:g} deg from keyframe {k}", flush=True); air['floor'] = info['floor_deg']
             pose6 = (float(rp[0]), float(rp[1]), yaw, *pb)
             if sending:
                 (tx.send_kf(dg, k % 4 == 0) if GR is not None else tx.send(dg)); st['kf_sent'] += 1; LAT.append(now() - tq)
@@ -739,7 +735,7 @@ def main():
                         except Exception as ex: log('error', where='own_early', err=repr(ex))
             else: st['kf_warm'] += 1; st['kf_ground' if air['t_off'] is None else 'kf_hold'] += 1   # processed, not sent: before the latch / in the hold
             log('own_kf', k=k, t_img=t_img, t_kf=tq, epoch=ep, age=age, pose=pose6, sent=sending, n_dg=len(dg), bytes=sum(len(g) for g in dg), wait_ms=1e3 * (t1 - t0), proc_ms=1e3 * (t2 - t1),
-                n_tri=info['n_tri'], n_mem=info['n_mem'], n3=info['n3_packet'], partners=info['n_partners'], health=info['hl'], floor=info['floor_deg'], z=float(pwb[2]), dz=dz, prof=prof,
+                n_tri=info['n_tri'], n_mem=info['n_mem'], n3=info['n3_packet'], partners=info['n_partners'], health=info['hl'], z=float(pwb[2]), dz=dz, prof=prof,
                 t_start=now() - (time.perf_counter() - t0), w_start=time.time() - (time.perf_counter() - t0))
 
     # ---- receiver thread
@@ -992,7 +988,7 @@ def main():
                    'sender_wait_ms_med': float(np.median(tm[:, 0]) * 1e3) if len(tm) else None, 'sender_ms_med': float(np.median(tm[:, 1]) * 1e3) if len(tm) else None,
                    **link_counts(), 'rx_no_calib': st['rx_no_calib'], 'solves': st['solves'], 'solve_stale': st['solve_stale'],
                    'solve_ms_med': float(np.median(list(solve_ms))) if solve_ms else None, 'queue': len(SQ.q), 'lat_min_s': nd.lat_min, 'own_epoch': nd.own_epoch,
-                   'rx_error': st['rx_error'], 'takeoff': air['t_off'] is not None, 'floor_deg': air['floor'], 'peers': {str(p): nd.state(p)['status'] for p in list(nd.peers)},
+                   'rx_error': st['rx_error'], 'takeoff': air['t_off'] is not None, 'peers': {str(p): nd.state(p)['status'] for p in list(nd.peers)},
                    'nearest_first': dict(nd.n_r1) if C['nearest'] else None, 'ray_lut': dict(LUTN) if C['ray_lut'] else None, 'fast_side': dict(FSC) if C['fast_side'] else None, 'fast_dec': dict(node15.DEC_CHK) if node15.FAST_DEC else None, 'imu_raw': [st['imu_raw_checked'], st['imu_raw_diff']] if C['imu_raw'] else None, 'intake': [st['intake'], st['intake_err']] if ros_in is not None else None, 'prep_skipped': st['prep_skipped'] if C['prep'] else None, 'fast_g': dict(RX.LGG.CHK) if os.environ.get('LG_FAST_OUT') == '1' else None,
                    'pipeline': ({'in_flight': PIPE.in_flight(), 'submitted': PIPE.n_sub, 'done': PIPE.n_done, 'drops': dict(NS), 'c_worker_alive': PIPE.cw.alive() if PIPE.cw is not None else None,
                                  **({'checked': PIPE.n_check, 'differ': PIPE.n_diff} if PIPE.check else {})}
